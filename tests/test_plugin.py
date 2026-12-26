@@ -70,20 +70,27 @@ class StoreTest(unittest.TestCase):
         store.add_project(path, "alpha", "Alpha")
         self.assertEqual(len(store.list_pings(path)), 1)
 
-    def test_a_database_from_version_0_4_accepts_role_requests(self):
-        path = store.database(self.root)
-        old = {**store._ADDED, "owner_requests": {
-            "purpose": f"TEXT CHECK (purpose IN {store._OLD_PURPOSES})"}}
+    def test_an_older_database_accepts_the_new_kinds_of_requests(self):
+        for version, purposes in (("0.4", "('project', 'plan', 'result')"),
+                                  ("0.5", "('project', 'plan', 'result', 'role')")):
+            with self.subTest(version):
+                self.update_from(self.root / version, purposes)
+
+    def update_from(self, root, purposes):
+        path = store.database(root)
+        old = {**store._ADDED, "owner_requests": {"purpose": f"TEXT CHECK (purpose IN {purposes})"}}
+        access = {"folder": "/x", "mode": "read"}
         ask = ("agent-a", CEO, None, "s1", "approval", "normal")
-        with patch.object(store, "_ADDED", old), patch.object(store, "_allow_role_requests", lambda connection: None):
+        with patch.object(store, "_ADDED", old), patch.object(store, "_allow_new_purposes", lambda connection: None):
             store.add_request(path, *ask, "New?", "B", "project", {"name": "N", "goal": "G", "brief": "B"})
             before = store.list_requests(path)
             with self.assertRaises(sqlite3.IntegrityError):
-                store.add_request(path, *ask, "Role?", "B", "role", {"role": "r", "data": {}})
+                store.add_request(path, *ask, "Access?", "B", "access", access)
         self.assertEqual(store.list_requests(path), before)
         self.assertEqual(store.find_proposal(path, 1)["name"], "N")
         row, _ = store.add_request(path, *ask, "Role?", "B", "role", {"role": "r", "data": {}})
         self.assertEqual(row["id"], 2)
+        store.add_request(path, *ask, "Access?", "B", "access", access)
         with sqlite3.connect(path) as raw:
             self.assertEqual(raw.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(raw.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE '%_new'").fetchone(), (0,))
@@ -142,12 +149,13 @@ class LayerTest(unittest.TestCase):
             CEO: {"pm_ping", "list_projects", "get_project", "list_roles", "ask_owner", "propose_project", "update_brief",
                   "propose_role", "update_role"},
             MANAGER: {"pm_ping", "list_projects", "get_project", "ask_owner", "submit_plan", "report_status",
-                      "submit_result"},
+                      "submit_result", "request_access"},
         }
         role = {"description": "D", "folder": "project", "access": "read", "tools": [], "access_method": "M",
                 "rules": ["R"], "text": "T"}
         examples = {
             "propose_role": {"name": "New", **role}, "update_role": {"role": "reviewer", **role},
+            "request_access": {"path": self.home + "/workspace/company", "mode": "read", "reason": "R"},
             "get_project": {"project": "alpha"}, "ask_owner": QUESTION, "submit_plan": {"plan": "1."},
             "propose_project": {"name": "New", "goal": "G", "brief": "B"}, "report_status": {"summary": "Fine."},
             "update_brief": {"project": "alpha", "brief": "B"}, "submit_result": {"summary": "Done."},

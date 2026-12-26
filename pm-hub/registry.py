@@ -9,6 +9,7 @@ database, so nothing the model writes can change it.
 
 import json
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from inspect import Parameter, Signature, signature
@@ -26,6 +27,7 @@ SUBJECT_LIMIT = 160
 NAME_LIMIT = 60
 REPORT_LIMIT = 500
 ROLE_TEXT_LIMIT = 4000
+ACCESS_IN_WORDS = {"read": "Read", "read-write": "Read and write"}
 
 
 class Refused(Exception):
@@ -261,7 +263,37 @@ def ask_owner(caller: Caller, kind: Literal["approval", "information"], subject:
     subject: one sentence that says what you need. The owner sees only this line in the list.
     body: what you want to do or know, why, and what happens after a yes or a no.
     priority: "urgent" only when work stands still or damage is near, "high" when it blocks you soon."""
+    if len(" ".join(subject.split())) > SUBJECT_LIMIT:
+        raise Refused(f"The subject is one line of at most {SUBJECT_LIMIT} characters. Move the details to the body.")
     return _send_to_owner(caller, kind, priority, subject, body)
+
+
+def request_access(caller: Caller, path: str, mode: Literal["read", "read-write"], reason: str) -> dict:
+    """Ask the owner to open one more folder for you, for example the folder of another project. It opens only after
+    the owner approves it in the CEO Inbox, and the owner can end it at any time. Hermes' own files are never opened.
+
+    path: the full path of one folder that exists, not of a file. It opens with everything inside it, so ask for the
+    smallest folder that is enough.
+    mode: "read", or "read-write" only when you have to change something there.
+    reason: what you need from it and why, in one or two sentences."""
+    role = roles.find(caller.role, store.list_roles(caller.database))
+    reach = roles.reach(caller.role, role, caller.home, caller.project, store.list_grants(caller.database, caller.agent))
+    # The owner must see the exact path, so one that looks different on the page than it is cannot be asked for.
+    if not path.isprintable() or path != " ".join(path.split()):
+        raise Refused("Give the path without line breaks, special characters or double spaces.")
+    reason = " ".join(reason.split())
+    if not path or not reason:
+        raise Refused("Give a path and a reason.")
+    folder = Path(os.path.realpath(reach.base / path))
+    if not str(folder).isprintable() or not folder.is_dir() or roles.off_limits(folder, caller.home):
+        raise Refused(f"You cannot ask for {path}. Give the full path of a folder that exists, not of a file. Hermes' own "
+                      "files, and folders that contain them, are never opened.")
+    if reach.area(folder, write=mode == "read-write"):
+        raise Refused(f"{folder} is already open to you.")
+    words = ACCESS_IN_WORDS[mode]
+    return _send_to_owner(caller, "approval", "normal", f'{words} the folder "{folder.name}"? {folder}',
+                          f"Folder: {folder}, with everything in it\nAccess: {words}\nFor: {caller.agent}\n\n"
+                          f"The agent's reason: {reason}", "access", {"folder": str(folder), "mode": mode})
 
 
 def _send_to_owner(caller: Caller, kind: str, priority: str, subject: str, body: str, purpose: str | None = None,
@@ -274,8 +306,6 @@ def _send_to_owner(caller: Caller, kind: str, priority: str, subject: str, body:
     subject, body = " ".join(subject.split()), body.strip()
     if not subject or not body:
         raise Refused("Give a subject and a body.")
-    if len(subject) > SUBJECT_LIMIT:
-        raise Refused(f"The subject is one line of at most {SUBJECT_LIMIT} characters. Move the details to the body.")
     try:
         row, added = store.add_request(caller.database, caller.agent, caller.role, caller.project, caller.session_id,
                                        kind, priority, subject, body, purpose, proposal)
@@ -326,6 +356,8 @@ TOOLS = (
           needs_owner=True, changes=True),
     Entry(ask_owner, "Ask the owner for an approval or an answer, before doing what you may not decide alone",
           roles=frozenset({CEO, PROJECT_MANAGER}), changes=True, grantable=True),
+    Entry(request_access, "Ask the owner to open one more folder for you", roles=frozenset({PROJECT_MANAGER}),
+          needs_owner=True, changes=True),
     Entry(list_roles, "List the Pm-ai-hub roles and what each may do", roles=frozenset({CEO})),
     Entry(propose_role, "Propose a new role to the owner", roles=frozenset({CEO}), needs_owner=True),
     Entry(update_role, "Propose a change to a role", roles=frozenset({CEO}), needs_owner=True),

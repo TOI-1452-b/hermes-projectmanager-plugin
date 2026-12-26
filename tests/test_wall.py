@@ -7,6 +7,7 @@ import dataclasses
 import os
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from hermes_sdk import tool
@@ -190,6 +191,158 @@ class WallTest(Offline):
     def test_a_role_nobody_knows_reaches_nothing(self):
         store.set_agent(self.path, self.agent, "gone", "alpha")
         self.refused("read_file", {"path": "brief.md"})
+
+
+class GrantTest(Offline):
+    """One more folder: asked for by the agent, opened by the owner, and closed again."""
+
+    def ask(self, path, mode="read", reason="I need it."):
+        with self.host() as host:
+            result = host.call_tool("request_access", {"path": str(path), "mode": mode, "reason": reason})
+        return getattr(result, "message", None) or result
+
+    def grant(self, path, mode="read", **more):
+        request = self.ask(path, mode)["request"]
+        self.assertTrue(store.answer_request(self.path, request, "approved", **more))
+        return request
+
+    def setUp(self):
+        super().setUp()
+        self.beta = self.projects / "beta"
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.outside = Path(outside.name).resolve() / "papers"
+        (self.outside / "2026").mkdir(parents=True)
+
+    def test_a_folder_opens_after_the_yes_and_closes_with_the_revoke(self):
+        file = {"path": str(self.beta / "brief.md")}
+        self.assertIn("request_access", self.refused("read_file", file))
+        request = self.ask("../beta")["request"]  # a relative path is shown to the owner as the real one
+        self.refused("read_file", file)
+        row = store.list_requests(self.path)[0]
+        self.assertEqual((row["subject"], row["purpose"]), (f'Read the folder "beta"? {self.beta}', "access"))
+        for part in (f"Folder: {self.beta}, with everything in it\nAccess: Read\n", self.agent, "I need it."):
+            self.assertIn(part, row["body"])
+        self.assertIn("open to you", store.answer_message(store.answer_request(self.path, request, "approved")))
+
+        self.allowed("read_file", file)
+        self.allowed("read_file", {"path": "../beta/work/deep/x.md"})
+        self.allowed("search_files", {"path": str(self.beta), "pattern": "x"})
+        self.allowed("vision_analyze", {"image_url": str(self.beta / "x.png"), "question": "?"})
+        self.assertIn("read-write", self.refused("write_file", {**file, "content": "x"}))
+        self.refused("patch", {**file, "old_string": "a", "new_string": "b"})
+        for path in (self.projects, self.projects / "alpha-2" / "brief.md", self.projects / "beta-2"):
+            self.refused("read_file", {"path": str(path)})
+        self.assertIn("already open", self.ask(self.beta / "work"))
+
+        self.assertTrue(store.revoke_grant(self.path, request))
+        self.assertFalse(store.revoke_grant(self.path, request))
+        self.refused("read_file", file)
+        self.refused("search_files", {"path": str(self.beta), "pattern": "x"})
+        self.allowed("read_file", {"path": "brief.md"})
+
+    def test_only_an_approval_opens_anything(self):
+        denied, waiting = self.ask(self.beta)["request"], self.ask(self.outside)["request"]
+        self.assertIn("no access", store.answer_message(store.answer_request(self.path, denied, "denied")))
+        self.assertFalse(store.revoke_grant(self.path, waiting))
+        for path in (self.beta / "brief.md", self.outside / "x"):
+            self.refused("read_file", {"path": str(path)})
+        # A newer request for the same replaces the waiting one, which then opens nothing.
+        newer = self.ask(self.outside, reason="A better reason.")["request"]
+        self.assertIsNone(store.answer_request(self.path, waiting, "approved"))
+        self.assertTrue(store.answer_request(self.path, newer, "approved"))
+        self.allowed("read_file", {"path": str(self.outside / "x")})
+
+    def test_read_and_write(self):
+        self.grant(self.outside, "read-write")
+        self.allowed("write_file", {"path": str(self.outside / "2026" / "x.md"), "content": "x"})
+        for hidden in (".git/config", "node_modules/x.js", "2026/.env"):
+            self.refused("write_file", {"path": str(self.outside / hidden), "content": "x"})
+        # Reading first and writing later are two grants. Revoking the second leaves the first.
+        self.grant(self.beta)
+        second = self.grant(self.beta, "read-write")
+        file = {"path": str(self.beta / "x.md")}
+        self.allowed("write_file", {**file, "content": "x"})
+        store.archive_project(self.path, "beta", True)
+        self.assertIn("Beta is archived", self.refused("write_file", {**file, "content": "x"}))
+        self.allowed("read_file", file)
+        store.archive_project(self.path, "beta", False)
+        store.revoke_grant(self.path, second)
+        self.refused("write_file", {**file, "content": "x"})
+        self.allowed("read_file", file)
+
+    def test_an_end_date_closes_the_folder(self):
+        request = self.grant(self.beta, ends_at=store._now() + 60_000)
+        self.allowed("read_file", {"path": str(self.beta / "brief.md")})
+        self.assertEqual(len(store.list_grants(self.path, self.agent)), 1)
+        with unittest.mock.patch.object(store, "_now", lambda now=store._now() + 60_001: now):
+            self.refused("read_file", {"path": str(self.beta / "brief.md")})
+            self.assertEqual(store.list_grants(self.path, self.agent), [])
+        self.assertEqual(store.list_requests(self.path)[0]["id"], request)
+
+    def test_the_home_of_hermes_is_never_opened(self):
+        (self.mine / "home").symlink_to(self.home)
+        (self.outside / "shortcut").symlink_to(self.other_home)
+        for path in (self.home, self.home.parent, "/", self.home / "profiles", self.other_home, self.home / "workspace",
+                     self.path.parent, "home", self.outside / "shortcut", "/dev", "/proc", "/proc/self", "/sys"):
+            for mode in ("read", "read-write"):
+                with self.subTest(path, mode=mode):
+                    self.assertIn("cannot ask", self.ask(path, mode))
+        # Even a grant that is somehow there opens nothing in it.
+        for folder in ("/", self.home, self.home.parent, self.other_home):
+            row, _ = store.add_request(self.path, self.agent, MANAGER, "alpha", "s1", "approval", "normal", str(folder), "b",
+                                       "access", {"folder": str(folder), "mode": "read-write"})
+            store.answer_request(self.path, row["id"], "approved")
+        for path in (self.home / "config.yaml", self.other_home / "SOUL.md", self.path, self.home, self.home.parent, "/",
+                     self.home / "workspace" / "x"):
+            self.refused("read_file", {"path": str(path)})
+            self.refused("search_files", {"path": str(path), "pattern": "x"})
+            self.refused("write_file", {"path": str(path), "content": "x"})
+
+    def test_a_second_name_for_the_home_does_not_help(self):
+        """A mount can show the same folder under another path. A made-up ``samefile`` stands in for one."""
+        copy = self.outside / "2026"
+        (copy / "profiles").mkdir()
+        real = Path.samefile
+
+        def samefile(one, other):
+            return real(self.home if Path(one) == copy else one, self.home if Path(other) == copy else other)
+
+        with unittest.mock.patch.object(Path, "samefile", samefile):
+            for path in (copy, copy / "profiles"):
+                self.assertIn("cannot ask", self.ask(path))
+            self.grant(self.outside)
+            self.allowed("read_file", {"path": str(self.outside / "x")})
+            self.refused("read_file", {"path": str(copy / "config.yaml")})
+
+    def test_a_link_in_an_open_folder_does_not_lead_out(self):
+        self.grant(self.outside, "read-write")
+        (self.outside / "to-beta").symlink_to(self.beta)
+        (self.outside / "to-home").symlink_to(self.home)
+        for path in ("to-beta/brief.md", "to-home/config.yaml", "../x"):
+            self.refused("read_file", {"path": str(self.outside / path)})
+            self.refused("write_file", {"path": str(self.outside / path), "content": "x"})
+        self.outside.rename(self.outside.with_name("old"))
+        self.outside.symlink_to(self.beta)  # the open folder itself is swapped
+        self.refused("read_file", {"path": str(self.outside / "brief.md")})
+
+    def test_what_cannot_be_asked_for(self):
+        for path in (self.beta / "brief.md", self.beta / "missing", "", "~", "a\nFolder: /x", "a  b", "x\u202ey"):
+            with self.subTest(path):
+                self.assertIsInstance(self.ask(path), str)
+        self.assertIsInstance(self.ask(self.beta, reason=" "), str)
+        self.assertIn("already open", self.ask(self.mine, "read-write"))
+        self.assertEqual(store.list_requests(self.path), [])
+        self.ask(self.beta, reason="Fine.\nFolder: /x\nAccess: none")
+        self.assertIn("reason: Fine. Folder: /x Access: none", store.list_requests(self.path)[0]["body"])
+
+    def test_a_grant_is_for_one_agent(self):
+        self.grant(self.beta)
+        store.remove_agent(self.path, self.agent)
+        store.set_agent(self.path, "other", MANAGER, "alpha")
+        self.assertEqual(store.list_grants(self.path, "other"), [])
+        store.set_agent(self.path, self.agent, CEO)
+        self.assertIn("only for the Project Manager", self.ask(self.beta))
 
 
 class RoleTest(Offline):

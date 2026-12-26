@@ -51,29 +51,52 @@ def access_in_words(role: dict) -> str:
 
 @dataclass(frozen=True)
 class Reach:
-    """Where a role may read and write. All paths are real ones, without links."""
+    """Where an agent may read and write. All paths are real ones, without links."""
 
-    base: Path
+    base: Path  # the agent's own folder
     write: bool
+    home: Path
     sealed: Path | None = None  # inside ``base``, but never written to
+    grants: tuple[tuple[Path, bool], ...] = ()  # other folders the owner opened, and whether to write there
 
-    def reads(self, path: Path) -> bool:
-        return path.is_relative_to(self.base)
+    def area(self, path: Path, write: bool = False) -> Path | None:
+        """The open folder this path is in, or None when the agent may not read it (or write to it)."""
+        if path.is_relative_to(self.base) and (
+                not write or (self.write and not (self.sealed and path.is_relative_to(self.sealed)))):
+            return self.base
+        return next((folder for folder, writable in self.grants if (writable or not write)
+                     and path.is_relative_to(folder) and not off_limits(path, self.home)), None)
 
-    def writes(self, path: Path) -> bool:
-        return self.write and self.reads(path) and not (self.sealed and path.is_relative_to(self.sealed))
+
+def off_limits(path: Path, home: Path) -> bool:
+    """Whether no grant may ever cover this real path: Hermes' home except the company folder, a folder that has
+    Hermes' home in it, and what the system shows about running programs. It compares the folders themselves,
+    so a second name for one (another mount, other capitals) does not help."""
+    if path.is_relative_to(os.path.realpath(company(home))):
+        return False
+
+    def same(one: Path, other: Path) -> bool:
+        try:
+            return one.samefile(other)
+        except OSError:
+            return False
+
+    hermes = Path(os.path.realpath(home))
+    return (path.parts[1:2] in (("proc",), ("sys",), ("dev",)) or any(same(up, hermes) for up in (path, *path.parents))
+            or any(same(up, path) for up in hermes.parents))
 
 
-def reach(key: str, role: dict, home: Path, project: str | None) -> Reach | None:
-    """None when the role needs a project and the agent has none."""
+def reach(key: str, role: dict, home: Path, project: str | None, grants: list[dict] = ()) -> Reach | None:
+    """None when the role needs a project and the agent has none. ``grants`` are rows of the store."""
     if role["folder"] == "company":
         base = Path(os.path.realpath(company(home)))
-        return Reach(base, write=key == CEO, sealed=base / "projects")
+        return Reach(base, write=key == CEO, home=home, sealed=base / "projects")
     if project is None:
         return None
     # The project's own folder must not be a link: that would move the wall.
     projects = Path(os.path.realpath(company(home) / "projects"))
-    return Reach(projects / project, write=role["access"] == "read-write")
+    return Reach(projects / project, write=role["access"] == "read-write", home=home,
+                 grants=tuple((Path(grant["folder"]), grant["mode"] == "read-write") for grant in grants))
 
 
 def text(key: str, role: dict, folder: Path, project: str = "") -> str:

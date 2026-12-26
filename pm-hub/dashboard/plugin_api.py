@@ -35,6 +35,7 @@ _SETUP_LATE_MS = 400_000
 class Answer(BaseModel):
     decision: Literal["approved", "denied"]
     comment: str = ""
+    ends_at: int | None = None  # milliseconds since 1970: when an approved access ends
 
 
 class Priority(BaseModel):
@@ -128,7 +129,9 @@ class Backend:
         @router.post("/requests/{request}/answer")
         def answer(request: int, body: Answer) -> dict:
             comment = body.comment.strip() if body.decision == "denied" else ""
-            return changed(store.answer_request(database(), request, body.decision, comment or None),
+            if body.ends_at is not None and body.ends_at <= time.time() * 1000:
+                raise HTTPException(422, "The end date is in the past.")
+            return changed(store.answer_request(database(), request, body.decision, comment or None, ends_at=body.ends_at),
                            "This request already has an answer, or its project is being set up.")
 
         @router.post("/requests/{request}/priority")
@@ -152,8 +155,9 @@ class Backend:
 
         @router.get("/projects/{slug}")
         def project(slug: str) -> dict:
-            find_project(slug)
+            manager = find_project(slug)["project_manager"]
             return {"folder": str(projects.folder(home(), slug)), "brief": projects.read_brief(home(), slug),
+                    "grants": store.list_grants(database(), manager) if manager else [],
                     **projects.list_files(home(), slug)}
 
         @router.get("/projects/{slug}/file")
@@ -170,6 +174,13 @@ class Backend:
         def archive(slug: str, change: Literal["archive", "reopen"]) -> dict:
             find_project(slug)
             store.archive_project(database(), slug, change == "archive")
+            announce("projects.changed")
+            return {"ok": True}
+
+        @router.post("/grants/{request}/revoke")
+        def revoke(request: int) -> dict:
+            if not store.revoke_grant(database(), request):
+                raise HTTPException(409, "This access was already revoked.")
             announce("projects.changed")
             return {"ok": True}
 

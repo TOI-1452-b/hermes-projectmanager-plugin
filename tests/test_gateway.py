@@ -282,6 +282,65 @@ class GatewayTest(Gateway):
         self.assertEqual(log("list_roles")[0], ("second", "project-manager", "refused"))
         self.assertEqual(len({c["session_id"] for c in store.list_calls(path) if c["tool"] == "list_roles"}), 3)
 
+    def test_a_folder_opens_and_closes_in_the_same_chat(self):
+        path, folders = store.database(HOME), HOME / "workspace" / "company" / "projects"
+        for slug in ("one", "two"):
+            store.add_project(path, slug, slug.title())
+            (folders / slug).mkdir(parents=True)
+        store.set_agent(path, "second", "project-manager", "one")
+        self.addCleanup(store.remove_agent, path, "second")
+        outside = HOME.parent / "papers"
+        outside.mkdir()
+        page = Page(self.port)
+        self.addCleanup(page.close)
+        session = page.call("session.create", {"profile": "second"})["stored_session_id"]
+        api = "/api/plugins/pm-hub"
+        self.tries = 0
+
+        def tries(folder):
+            """What the chat gets when it reads a file there, and whether it can write one."""
+            self.tries += 1
+            mark = f"try-{self.tries}."
+            (folder / f"{mark}md").write_text(f"text of {mark}")
+            page.send(session, "second", ask_all(("read_file", {"path": str(folder / f"{mark}md")}),
+                                                 ("write_file", {"path": str(folder / f"new-{mark}md"), "content": "x"})),
+                      f"grant-{mark}")
+            read = self.until(lambda: next((text for tool, text in FakeModel.results
+                                            if tool == "read_file" and mark in text), None), "No answer")
+            new = folder / f"new-{mark}md"
+            # Hermes sends both results together, so the write is done too.
+            return f"text of {mark}" in read, new.exists()
+
+        def grant(folder, mode, **more):
+            page.send(session, "second", ask("request_access", {"path": str(folder), "mode": mode, "reason": "R"}),
+                      f"ask-{folder.name}")
+            row = self.until(lambda: next((r for r in store.list_requests(path) if r["purpose"] == "access"
+                                           and r["status"] == "needs_you"), None), "No request arrived")
+            route = f"{api}/requests/{row['id']}/answer"
+            self.assertEqual(self.get(route, body={"decision": "approved", "ends_at": 1})[0], 422)
+            status, saved = self.get(route, body={"decision": "approved", **more})
+            self.assertEqual(status, 200)
+            page.submit(saved["request"])
+            self.until(lambda: self.request(row["id"])["status"] == "done", "The agent never finished with the answer")
+            return row["id"]
+
+        self.assertEqual(tries(folders / "two"), (False, False))
+        first = grant(folders / "two", "read")
+        self.assertEqual(tries(folders / "two"), (True, False))
+        end = int(time.time() * 1000) + 600_000
+        second = grant(outside, "read-write", ends_at=end)
+        self.assertEqual(tries(outside), (True, True))
+        listed = self.get(f"{api}/projects/one")[1]["grants"]
+        self.assertEqual({(g["request"], g["folder"], g["mode"], g["ends_at"]) for g in listed},
+                         {(first, str((folders / "two").resolve()), "read", None),
+                          (second, str(outside.resolve()), "read-write", end)})
+        for request in (first, second):
+            self.assertEqual(self.get(f"{api}/grants/{request}/revoke", body={})[0], 200)
+            self.assertEqual(self.get(f"{api}/grants/{request}/revoke", body={})[0], 409)
+        self.assertEqual(tries(folders / "two"), (False, False))
+        self.assertEqual(tries(outside), (False, False))
+        self.assertEqual(self.get(f"{api}/projects/one")[1]["grants"], [])
+
     def test_pings_from_two_agents_reach_the_page_route(self):
         for agent in ("default", "second"):
             self.chat(agent, ask("pm_ping"))

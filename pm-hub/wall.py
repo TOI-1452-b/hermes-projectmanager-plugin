@@ -53,8 +53,11 @@ def _member(ctx: HookContext) -> dict | None:
 
 
 def _reach(ctx: HookContext, member: dict) -> roles.Reach:
-    role = roles.find(member["role"], store.list_roles(store.database(ctx.services.profile_home)))
-    reach = role and roles.reach(member["role"], role, projects.root(ctx.services.profile_home), member["project"])
+    path = store.database(ctx.services.profile_home)
+    role = roles.find(member["role"], store.list_roles(path))
+    # Read on every call, so a grant or a revoke counts from the next one.
+    reach = role and roles.reach(member["role"], role, projects.root(ctx.services.profile_home), member["project"],
+                                 store.list_grants(path, member["agent"]))
     if not reach:
         raise Stop("Your role in Pm-ai-hub is not set up completely, so you cannot use tools. Tell the user.")
     return reach
@@ -123,25 +126,32 @@ def _inside(ctx: HookContext, member: dict, given: object) -> Path:
     if not isinstance(given, str) or "\0" in given or not os.path.isabs(given) or os.path.realpath(given) != given:
         raise Stop(f"Give a path inside your folder, {reach.base}.")
     path = Path(given)
-    if not reach.reads(path):
-        raise Stop(f"{given} is outside your folder, {reach.base}. Do not look for a way around it. If you need it, ask "
-                   "the owner with ask_owner.")
+    if not reach.area(path):
+        ask = "request_access" if member["role"] == roles.PROJECT_MANAGER else "ask_owner"
+        raise Stop(f"{given} is outside your folder, {reach.base}, and the owner has not opened it for you. Do not look "
+                   f"for a way around it. If you need it, ask the owner with {ask}.")
     return path
 
 
 def _check_write(ctx: HookContext, member: dict, path: Path) -> None:
     reach = _reach(ctx, member)
-    if not reach.writes(path):
+    area = reach.area(path, write=True)
+    if area is None and reach.write and not reach.sealed:
+        raise Stop("You may only read this folder. If you have to change something in it, ask the owner with "
+                   "request_access and the mode read-write.")
+    if area is None:
         raise Stop("Your role can read project folders, but not change anything in them. The Project Manager of the "
                    "project does that.")
-    inside = path.relative_to(reach.base).parts
+    inside = path.relative_to(area).parts
     if any(part.startswith(".") or part.lower() == "node_modules" for part in inside):
         # Hermes, git and other programs run or load what such files say.
         raise Stop("You cannot write hidden files or folders (a name that starts with a dot), or node_modules.")
-    if member["project"]:
-        found = store.list_projects(store.database(ctx.services.profile_home), only=member["project"])
-        if found and found[0]["archived_at"] is not None:
-            raise Stop("This project is archived, so it can only be read. The owner can reopen it.")
+    # A granted folder can belong to another project. An archived one is only read, whoever asks.
+    folders = Path(os.path.realpath(roles.company(reach.home))) / "projects"
+    touched = {member["project"], *(path.relative_to(folders).parts[:1] if path.is_relative_to(folders) else ())}
+    for project in store.list_projects(store.database(ctx.services.profile_home)):
+        if project["project"] in touched and project["archived_at"] is not None:
+            raise Stop(f"The project {project['name']} is archived, so it can only be read. The owner can reopen it.")
 
 
 def _check_image(ctx: HookContext, member: dict, source: object) -> None:

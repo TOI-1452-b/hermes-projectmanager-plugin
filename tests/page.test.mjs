@@ -8,7 +8,7 @@ const source = await readFile(new URL('../pm-hub/desktop/plugin.js', import.meta
 const sdk = `
 export const Badge = 'Badge', Button = 'Button', ConfirmDialog = 'ConfirmDialog', RowButton = 'RowButton'
 export const Dialog = 'Dialog', DialogContent = 'DialogContent', DialogHeader = 'DialogHeader', DialogTitle = 'DialogTitle'
-export const Textarea = 'Textarea', SearchField = 'SearchField'
+export const Input = 'Input', Textarea = 'Textarea', SearchField = 'SearchField'
 export const DropdownMenu = 'DropdownMenu', DropdownMenuContent = 'DropdownMenuContent'
 export const DropdownMenuItem = 'DropdownMenuItem', DropdownMenuTrigger = 'DropdownMenuTrigger'
 export const SegmentedControl = 'SegmentedControl', Select = 'Select', SelectContent = 'SelectContent'
@@ -439,7 +439,7 @@ for (const [name, agent, setting, soul, applied] of [
     const switched = called.filter(([, method]) => method === 'plugins.manage').map(call => [call[2].profile, call[2].enable])
     assert.deepEqual(switched, agent.up_to_date ? [] : [['pm-x', false], ['pm-x', true]])
     assert.deepEqual(saved, applied ? [['/agents/pm-x/role', { version: 'v2' }]] : [])
-    assert.equal(called.filter(([kind]) => kind === 'notify').length, applied ? 1 : 0)
+    assert.equal(called.filter(([kind]) => kind === 'notify').length, applied ? (agent.up_to_date ? 1 : 2) : 0)
   })
 }
 
@@ -451,7 +451,75 @@ test('an agent that did not load the current code is reported and tried again', 
   const { called } = load({ rest, call })
   await settled()
   assert.deepEqual(saved, [])
-  assert.match(String(called.find(([kind]) => kind === 'notifyError')[1]), /pm-x are not active yet/)
+  const notices = called.filter(([kind]) => kind === 'notify').map(([, notice]) => notice)
+  assert.deepEqual(notices.map(notice => [notice.id, notice.kind]), [['pm-hub-update', 'warning'], ['pm-hub-update', 'error']])
+  assert.match(notices[1].message, /pm-x are not active yet/)
+})
+
+test('during an update a message names the agent until all are done, and a failure does not stop the others', async () => {
+  const saved = []
+  const agents = ['pm-a', 'pm-b', 'pm-c'].map(agent => holder({ agent, up_to_date: false }))
+  const rest = async (path, options) => (options && saved.push(path), { requests: [], roles, agents })
+  const call = (kind, method, params) =>
+    method === 'plugins.manage' ? { gateway_reloaded: params.profile !== 'pm-a' } : { code: 0, output: '' }
+  const { called } = load({ rest, call })
+  await settled()
+  const notices = called.filter(([kind]) => kind === 'notify').map(([, notice]) => notice)
+  assert.ok(notices.every(notice => notice.id === 'pm-hub-update'))
+  assert.deepEqual(notices.map(notice => notice.title), [
+    'Updating your agents: 1 of 3', 'Updating your agents: 2 of 3', 'Updating your agents: 3 of 3',
+    'Not every agent has the current rules'
+  ])
+  assert.match(notices[3].message, /pm-a/)
+  assert.doesNotMatch(notices[3].message, /pm-b|pm-c/)
+  assert.deepEqual(saved, ['/agents/pm-b/role', '/agents/pm-c/role'])
+})
+
+test('an approved access can get a last day, and only that kind of request asks for one', async () => {
+  for (const [purpose, day, sent] of [
+    ['access', '2030-01-31', { decision: 'approved', ends_at: new Date(2030, 0, 31, 23, 59, 59, 999).getTime() }],
+    ['access', '', { decision: 'approved' }],
+    ['plan', null, { decision: 'approved' }]
+  ]) {
+    const saved = []
+    const request = row(1, { purpose })
+    const rest = async (path, options) =>
+      (options && saved.push(options.body), { request: { ...request, delivery: {} }, requests: [request], projects: [] })
+    const { shown } = load({ rest })
+    const draw = () => {
+      globalThis.slot = 0
+      globalThis.answer = { data: { requests: [request], projects: [] } }
+      return shown.get('inbox').render()
+    }
+    button(draw(), 'Approve')[0].props.onClick()
+    const [field] = all(draw(), node => node.type === 'Input')
+    assert.equal(Boolean(field), purpose === 'access')
+    if (day) field.props.onChange({ target: { value: day } })
+    all(draw(), node => node.type === 'ConfirmDialog')[0].props.onConfirm()
+    await settled()
+    assert.deepEqual(saved, [sent])
+  }
+})
+
+test('the project page lists the open folders, and Revoke closes one', async () => {
+  const saved = []
+  const { shown } = load({ rest: async (path, options) => (options && saved.push(path), { requests: [], projects: [] }) })
+  const project = { project: 'alpha', name: 'Alpha', status: 'working', project_manager: 'pm-alpha', needs_you: 0 }
+  const draw = grants => {
+    globalThis.slot = 0
+    globalThis.answer = { data: { requests: [], projects: [project], ceo: null, setup: null, folder: '/a', brief: 'B', files: [], grants } }
+    return shown.get('projects').render()
+  }
+  all(draw([]), node => node.type === 'RowButton')[0].props.onClick()
+  assert.match(JSON.stringify(draw([])), /cannot read or write any other folder/)
+  const page = draw([
+    { request: 7, folder: '/b', mode: 'read', ends_at: null },
+    { request: 8, folder: '/c', mode: 'read-write', ends_at: 0 + 86_400_000 }
+  ])
+  assert.match(JSON.stringify(page), /\/b.*Read · no end date.*\/c.*Read and write · until 1970-01-02/)
+  button(page, 'Revoke')[1].props.onClick()
+  await settled()
+  assert.deepEqual(saved, ['/grants/8/revoke'])
 })
 
 test('colours come from the theme', () => {

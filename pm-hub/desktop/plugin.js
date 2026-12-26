@@ -20,6 +20,7 @@ import {
   fmtDateTime,
   formatAgo,
   host,
+  Input,
   Loader,
   queryClient,
   ROUTES_AREA,
@@ -336,9 +337,11 @@ const CONFIRM = {
 function RequestList({ refresh, requests, rest }) {
   const [asked, setAsked] = useState(null)
   const [comment, setComment] = useState('')
+  const [lastDay, setLastDay] = useState('')
 
   const ask = next => {
     setComment('')
+    setLastDay('')
     setAsked(next)
   }
 
@@ -389,7 +392,16 @@ function RequestList({ refresh, requests, rest }) {
       }
 
       // Saved first, sent second: if sending fails, the answer is not lost.
-      const body = comment.trim() && decision === 'denied' ? { decision, comment: comment.trim() } : { decision }
+      const body = { decision }
+
+      if (decision === 'denied' && comment.trim()) {
+        body.comment = comment.trim()
+      }
+
+      if (decision === 'approved' && request.purpose === 'access' && lastDay) {
+        body.ends_at = new Date(`${lastDay}T23:59:59.999`).getTime()
+      }
+
       const saved = await post(rest, `/requests/${request.id}/answer`, body)
 
       await send(saved.request)
@@ -418,7 +430,8 @@ function RequestList({ refresh, requests, rest }) {
       asked
         ? jsx(ConfirmDialog, {
             confirmLabel: CONFIRM[asked.decision].label,
-            description: asked.request.subject,
+            // A long path must wrap: the owner has to see all of it.
+            description: jsx('span', { className: 'wrap-anywhere', children: asked.request.subject }),
             destructive: asked.decision === 'denied',
             onClose: () => setAsked(null),
             // Closes at once. The line and the messages show how it goes, and a setup can take a minute.
@@ -431,7 +444,7 @@ function RequestList({ refresh, requests, rest }) {
             children: jsxs(Fragment, {
               children: [
                 jsx('p', {
-                  className: 'max-h-64 overflow-auto whitespace-pre-wrap text-sm text-(--ui-text-secondary)',
+                  className: 'max-h-64 overflow-auto whitespace-pre-wrap wrap-anywhere text-sm text-(--ui-text-secondary)',
                   children: asked.request.body
                 }),
                 asked.decision === 'denied'
@@ -442,6 +455,21 @@ function RequestList({ refresh, requests, rest }) {
                       onKeyDown: event => event.key === 'Escape' || event.stopPropagation(),
                       placeholder: 'What should change? (optional)',
                       value: comment
+                    })
+                  : null,
+                asked.decision === 'approved' && asked.request.purpose === 'access'
+                  ? jsxs('label', {
+                      className: 'flex items-center gap-3 text-sm',
+                      children: [
+                        'Last day of this access (optional)',
+                        jsx(Input, {
+                          className: 'w-44',
+                          onChange: event => setLastDay(event.target.value),
+                          onKeyDown: event => event.key === 'Escape' || event.stopPropagation(),
+                          type: 'date',
+                          value: lastDay
+                        })
+                      ]
                     })
                   : null
               ]
@@ -720,7 +748,38 @@ function ProjectFiles({ files, more, onOpen, onSave }) {
   })
 }
 
-function ProjectPage({ inbox, onArchive, onBack, onStart, project, rest }) {
+const MODE = { read: 'Read', 'read-write': 'Read and write' }
+
+/** The folders the owner opened for the Project Manager, besides its own. */
+function Grants({ grants, onRevoke }) {
+  return jsx('ul', {
+    children: grants.map(grant =>
+      jsxs(
+        'li',
+        {
+          className: 'flex items-center gap-3 border-b border-(--ui-stroke-secondary) py-1 text-sm',
+          children: [
+            jsx('span', { className: 'min-w-0 flex-1 break-all', children: grant.folder }),
+            jsx('span', {
+              className: 'shrink-0 text-xs text-(--ui-text-tertiary)',
+              children: `${MODE[grant.mode]} · ${grant.ends_at ? `until ${fmtDateTime.format(new Date(grant.ends_at))}` : 'no end date'}`
+            }),
+            jsx(Button, {
+              'aria-label': `Revoke access to ${grant.folder}`,
+              onClick: () => onRevoke(grant),
+              size: 'xs',
+              variant: 'secondary',
+              children: 'Revoke'
+            })
+          ]
+        },
+        grant.request
+      )
+    )
+  })
+}
+
+function ProjectPage({ inbox, onArchive, onBack, onRevoke, onStart, project, rest }) {
   const [file, setFile] = useState(null)
   const { data, isError } = useQuery({
     queryKey: [...PROJECTS, project.project],
@@ -728,6 +787,8 @@ function ProjectPage({ inbox, onArchive, onBack, onStart, project, rest }) {
     refetchInterval: POLL_MS
   })
   const read = path => rest(`/projects/${project.project}/file?path=${encodeURIComponent(path)}`)
+  // Right after an update the server part can still be the old one, which sends no grants.
+  const grants = data?.grants || []
   const missing = isError ? quiet('Could not load this.') : jsx(Loader, {})
 
   return jsxs(Fragment, {
@@ -787,10 +848,15 @@ function ProjectPage({ inbox, onArchive, onBack, onStart, project, rest }) {
       }),
       jsx(Section, {
         title: 'Access',
-        children: quiet(
-          `${project.project_manager || 'No Project Manager'} works in ${data?.folder || 'the project folder'}. ` +
-            'It cannot read or write anything else, and it has no shell.'
-        )
+        children: jsxs(Fragment, {
+          children: [
+            quiet(
+              `${project.project_manager || 'No Project Manager'} works in ${data?.folder || 'the project folder'} and has no shell. ` +
+                (grants.length ? 'You also opened these folders for it:' : 'It cannot read or write any other folder.')
+            ),
+            grants.length ? jsx(Grants, { grants, onRevoke }) : null
+          ]
+        })
       }),
       file
         ? jsx(Dialog, {
@@ -853,6 +919,7 @@ function ProjectsPage({ load, refresh, rest }) {
       onArchive: row =>
         attempt(() => post(rest, `/projects/${row.project}/${row.archived_at ? 'reopen' : 'archive'}`)).then(refresh),
       onBack: () => setOpen(null),
+      onRevoke: grant => attempt(() => post(rest, `/grants/${grant.request}/revoke`)).then(refresh),
       onStart: start,
       project,
       rest
@@ -950,27 +1017,59 @@ function applyRoles(rest, look) {
   return applying
 }
 
+async function applyRole(rest, agent) {
+  await limit(agent)
+  await host.request('profiles.configure', { name: agent.agent, soul: agent.soul })
+  if (!agent.up_to_date) {
+    await reload(agent.agent)
+  }
+  await post(rest, `/agents/${agent.agent}/role`, { version: agent.version })
+}
+
+// One slot, so each message about an update replaces the one before.
+const UPDATE_NOTICE = 'pm-hub-update'
+
 async function applyRolesNow(rest, look) {
   const { agents } = await rest('/roles')
+  const old = agents.filter(agent => !agent.up_to_date)
+  const failed = []
 
-  for (const agent of agents) {
-    if (agent.up_to_date && !(look && (await wasChanged(agent)))) {
-      continue
-    }
-
-    await limit(agent)
-    await host.request('profiles.configure', { name: agent.agent, soul: agent.soul })
-    if (!agent.up_to_date) {
-      await reload(agent.agent)
-    }
-    await post(rest, `/agents/${agent.agent}/role`, { version: agent.version })
+  for (const [done, agent] of old.entries()) {
     host.notify({
-      // A warning stays until the owner closes it.
-      kind: agent.up_to_date ? 'warning' : 'info',
-      message: agent.up_to_date
-        ? `The settings of ${agent.agent} did not fit its role, ${agent.role}. They were put back.`
-        : `${agent.agent} now has the current rules of its role, ${agent.role}.`
+      id: UPDATE_NOTICE,
+      // A warning stays until the next message.
+      kind: 'warning',
+      title: `Updating your agents: ${done + 1} of ${old.length}`,
+      message: `${agent.agent} is loading the current rules. Until this is done, your agents can still work by the old rules. Keep this window open. It can take a few minutes.`
     })
+    // One agent that fails must not keep the others from their rules.
+    await applyRole(rest, agent).catch(error => failed.push(`${agent.agent}: ${reason(error)}`))
+  }
+
+  if (failed.length) {
+    host.notify({
+      id: UPDATE_NOTICE,
+      kind: 'error',
+      title: 'Not every agent has the current rules',
+      message: `${failed.join(' ')} Reload the page to try again.`
+    })
+  } else if (old.length) {
+    host.notify({
+      id: UPDATE_NOTICE,
+      kind: 'success',
+      durationMs: 0,
+      message: `All agents have the current rules: ${old.map(agent => agent.agent).join(', ')}.`
+    })
+  }
+
+  for (const agent of look ? agents.filter(row => row.up_to_date) : []) {
+    if (await wasChanged(agent)) {
+      await applyRole(rest, agent)
+      host.notify({
+        kind: 'warning',
+        message: `The settings of ${agent.agent} did not fit its role, ${agent.role}. They were put back.`
+      })
+    }
   }
 }
 

@@ -40,6 +40,8 @@ Each agent row keeps the version of the role it was set up with. When the page l
 
 Hermes keeps the plugin's code in memory for each agent on its own. Switching the plugin off and on reloads it only for the agent that is selected. So after an update the page switches it off and on for each of our agents, and saves the new version only when Hermes confirms the reload. `tests/test_update.py` shows both: the wall is missing before, and present afterwards, also in a chat that was open.
 
+While agents load the current code, the page shows a message that stays until all of them are done. One that fails is named, and the others still get their rules.
+
 When the Role Hub opens, it also compares the settings themselves, puts back what was changed and tells the owner.
 
 ## Decisions
@@ -54,4 +56,4 @@ When the Role Hub opens, it also compares the settings themselves, puts back wha
 - When approvals are switched off in Hermes, calls to connected services run without a question.
 - Hermes saves very long web results in the agent's home. The agent cannot open those files.
 - No agent can be created with a proposed role yet. No ticket up to here asks for it.
-- `request_access` comes with ticket 08. Until then a refusal points to `ask_owner`.
+- More folders come with `request_access`, see `08-answers.md`.

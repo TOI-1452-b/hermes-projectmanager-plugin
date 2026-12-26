@@ -9,6 +9,7 @@ it by path.
 """
 
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -109,7 +110,21 @@ CREATE TABLE IF NOT EXISTS role_proposals (
     role TEXT NOT NULL,
     data TEXT NOT NULL
 );
+
+-- Folders outside its own that an agent asked for. Open from granted_at until ends_at or revoked_at. A row is
+-- never deleted, so this is also the log of every grant and revoke.
+CREATE TABLE IF NOT EXISTS grants (
+    request INTEGER PRIMARY KEY REFERENCES owner_requests (id),
+    agent TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('read', 'read-write')),
+    granted_at INTEGER,
+    ends_at INTEGER,
+    revoked_at INTEGER
+);
 """
+
+_PURPOSES = "purpose IN ('project', 'plan', 'result', 'role', 'access')"
 
 # Columns that came after the first version of a table.
 _ADDED = {
@@ -122,10 +137,9 @@ _ADDED = {
     },
     # The agent's main chat, when its first message was sent, and the version of the role it was set up with.
     "agents": {"chat_session": "TEXT", "started_at": "INTEGER", "role_version": "TEXT"},
-    # project, plan, result or role: what an approval of this request changes. NULL for ask_owner.
-    "owner_requests": {"purpose": "TEXT CHECK (purpose IN ('project', 'plan', 'result', 'role'))"},
+    # What an approval of this request changes. NULL for ask_owner.
+    "owner_requests": {"purpose": f"TEXT CHECK ({_PURPOSES})"},
 }
-_OLD_PURPOSES, _PURPOSES = "('project', 'plan', 'result')", "('project', 'plan', 'result', 'role')"
 
 # A log row keeps the start of a long result, so the log does not become a second copy of the data.
 _RESULT_LIMIT = 2000
@@ -147,7 +161,7 @@ def _open(path: Path) -> Iterator[sqlite3.Connection]:
         connection.row_factory = sqlite3.Row
         connection.executescript(_SCHEMA)
         _add_columns(connection)
-        _allow_role_requests(connection)
+        _allow_new_purposes(connection)
         connection.execute("PRAGMA foreign_keys = ON")
         with connection:
             yield connection
@@ -167,16 +181,16 @@ def _add_columns(connection: sqlite3.Connection) -> None:
                         raise
 
 
-def _allow_role_requests(connection: sqlite3.Connection) -> None:
-    """Version 0.4 allowed three purposes. SQLite cannot change a CHECK, so the table is copied once."""
+def _allow_new_purposes(connection: sqlite3.Connection) -> None:
+    """Older versions allowed fewer purposes. SQLite cannot change a CHECK, so the table is copied once."""
     find = "SELECT sql FROM sqlite_master WHERE name = 'owner_requests'"
-    if _OLD_PURPOSES not in connection.execute(find).fetchone()["sql"]:
+    if _PURPOSES in connection.execute(find).fetchone()["sql"]:
         return
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         old = connection.execute(find).fetchone()["sql"]
-        if _OLD_PURPOSES in old:  # else another process was faster
-            new = old.replace(_OLD_PURPOSES, _PURPOSES).replace("owner_requests", "owner_requests_new", 1)
+        if _PURPOSES not in old:  # else another process was faster
+            new = re.sub(r"purpose IN \([^)]*\)", _PURPOSES, old).replace("owner_requests", "owner_requests_new", 1)
             connection.execute(new)
             connection.execute("INSERT INTO owner_requests_new SELECT * FROM owner_requests")
             connection.execute("DROP TABLE owner_requests")
@@ -398,6 +412,9 @@ def add_request(path: Path, agent: str, role: str, project: str | None, session_
         if purpose == "role":
             connection.execute("INSERT INTO role_proposals (request, role, data) VALUES (?, ?, ?)",
                                (row["id"], proposal["role"], json.dumps(proposal["data"])))
+        elif purpose == "access":
+            connection.execute("INSERT INTO grants (request, agent, folder, mode) VALUES (?, ?, ?, ?)",
+                               (row["id"], agent, proposal["folder"], proposal["mode"]))
         elif proposal:
             connection.execute("INSERT INTO proposals (request, name, goal, brief) VALUES (?, ?, ?, ?)",
                                (row["id"], proposal["name"], proposal["goal"], proposal["brief"]))
@@ -434,8 +451,8 @@ def _change_request(path: Path, request: int, change: str, values: tuple, only_i
 
 
 def answer_request(path: Path, request: int, decision: str, reply: str | None = None,
-                   delivered: bool = False) -> dict | None:
-    """Record the owner's answer, and what it changes in the project. None when there is no such request, it
+                   delivered: bool = False, ends_at: int | None = None) -> dict | None:
+    """Record the owner's answer, and what it changes. ``ends_at`` is the end of an approved access. None when there is no such request, it
     already has an answer, or it is a proposal: a yes to that is recorded by ``finish_setup``."""
     now = _now()
     with _open(path) as connection:
@@ -451,7 +468,25 @@ def answer_request(path: Path, request: int, decision: str, reply: str | None = 
             connection.execute("INSERT INTO roles (role, data, changed_at) SELECT role, data, ? FROM role_proposals"
                                " WHERE request = ? ON CONFLICT (role) DO UPDATE SET data = excluded.data,"
                                " changed_at = excluded.changed_at", (now, request))
+        if row and decision == "approved" and row["purpose"] == "access":
+            connection.execute("UPDATE grants SET granted_at = ?, ends_at = ? WHERE request = ?", (now, ends_at, request))
         return dict(row) if row else None
+
+
+def list_grants(path: Path, agent: str) -> list[dict]:
+    """The folders that are open to an agent right now, besides its own."""
+    with _open(path) as connection:
+        rows = connection.execute(
+            "SELECT * FROM grants WHERE agent = ? AND granted_at IS NOT NULL AND revoked_at IS NULL"
+            " AND (ends_at IS NULL OR ends_at > ?) ORDER BY folder, request", (agent, _now()))
+        return [dict(row) for row in rows]
+
+
+def revoke_grant(path: Path, request: int) -> bool:
+    """False when there is no such grant, or it was already revoked."""
+    with _open(path) as connection:
+        return bool(connection.execute("UPDATE grants SET revoked_at = ? WHERE request = ? AND granted_at IS NOT NULL"
+                                       " AND revoked_at IS NULL", (_now(), request)).rowcount)
 
 
 def deliver_request(path: Path, request: int) -> dict | None:
@@ -476,6 +511,8 @@ _APPROVED = {
     "plan": "Start the work now, exactly as planned. Use report_status after each step, and submit_result at the end.",
     "result": "The project is finished. Thank the owner in one sentence and stop.",
     "role": "The role is saved and shows in the Role Hub. Do not propose it again. Tell the owner in one sentence.",
+    "access": "The folder is open to you now, with everything in it. Use its full path. The owner can end this at any "
+              "time. Continue your work.",
 }
 _TRY_AGAIN = {
     None: "do not do it, and do not look for a way around it. If it is still needed, send a new request with "
@@ -486,6 +523,8 @@ _TRY_AGAIN = {
     "result": "the project is not finished. Fix what the owner's comment says and call submit_result again.",
     "role": "nothing about the roles changed. Change the proposal to fit the owner's comment and send it again. "
             "Without a comment, ask the owner what should change.",
+    "access": "you have no access to the folder. Do not look for another way to it. Continue without it. If it is "
+              "still needed, send a new request with request_access and say what changed.",
 }
 
 

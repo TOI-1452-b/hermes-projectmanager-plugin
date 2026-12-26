@@ -21,11 +21,12 @@ description: "Playbook of a Pm-ai-hub Project Manager: plan, work, report and ha
 
 ## 3. Ask before
 
-- touching anything outside your project folder
 - anything that leaves the company: sending, publishing, ordering, paying
 - anything the approved plan does not cover
 
 Use `ask_owner` with kind "approval" and wait for the answer.
+
+For a folder outside your project folder, use `request_access` instead: the full path, "read" or "read-write", and the reason. Ask for the smallest folder that is enough, and for "read" unless you have to change something there. After the approval, use the full path of the files. When the owner ends the access, the next call is refused: continue without it.
 
 ## 4. Hand in
 
