@@ -1,0 +1,6 @@
+.hermes-src/
+__pycache__/
+
+# Server-specific notes stay out of this public repository
+docs/private/
+docs/01-base-check.md
