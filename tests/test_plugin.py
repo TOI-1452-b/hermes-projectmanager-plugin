@@ -35,6 +35,57 @@ CEO, MANAGER = registry.CEO, registry.PROJECT_MANAGER
 QUESTION = {"kind": "approval", "subject": "May I send the offer?", "body": "It goes to the client today."}
 
 
+def panel(**rows):
+    """What ``hermes secrets <vault> status`` prints."""
+    lines = [f"│   {label.replace('_', ' '):<20} {value:<40}│" for label, value in rows.items()]
+    return "\n".join(["  1Password: applied 1 secret", "╭─ status ─╮", *lines, "╰──────────╯"])
+
+
+class VaultTest(unittest.TestCase):
+    """Reading what Hermes' own commands print. test_setup.py does the same with the real commands."""
+
+    def judge(self, *given):
+        found = registry.vault.judge(*given)
+        return [found["installed"], found["connected"], found["read"]], found["detail"]
+
+    def test_1password(self):
+        ready = panel(Enabled="yes", Token_in_env="yes", op_binary="/x/op (2.44.0)")
+        missing = panel(Enabled="no", Token_in_env="no", op_binary="not found")
+        off = "1Password integration is disabled.  Run `hermes secrets onepassword setup` \nfirst.\n"
+        self.assertEqual(self.judge("onepassword", missing, 1, off),
+                         ([False] * 3, "1Password integration is disabled.  Run `hermes secrets onepassword setup` first."))
+        row = "┃ Env var ┃ Action ┃\n│ TEST    │ {} │\n└───┘\n{}\n  This was a dry-run — more would follow"
+        # Hermes ends with 0 in all of these.
+        for sync, passed, said in (
+                (row.format("would export", ""), True, ""), (row.format("would export (overrides)", ""), True, ""),
+                (row.format("would export", "").replace("│", "|"), True, ""),
+                (row.format("unresolved (see warnings)", "warning: op read failed"), False, "warning: op read failed"),
+                (row.format("skip (already set)", ""), False, ""),
+                ("No op:// references configured.  You would add one.", False, "No op:// references configured.  You would add one.")):
+            with self.subTest(sync):
+                self.assertEqual(self.judge("onepassword", ready, 0, sync), ([True, True, passed], said))
+        self.assertEqual(self.judge("onepassword", "a crash", 1, "a crash"), ([False] * 3, "a crash"))
+
+    def test_bitwarden(self):
+        ready = panel(Enabled="yes", Token_validation="passed", bws_binary="/x/bws (1.0)")
+        wrong = panel(Enabled="yes", Token_validation="failed", bws_binary="/x/bws (1.0)")
+        absent = panel(Enabled="no", Token_validation="not checked (integration disabled)", bws_binary="not installed")
+        self.assertEqual(self.judge("bitwarden", ready, 0, "No secrets in project."), ([True] * 3, ""))
+        self.assertEqual(self.judge("bitwarden", wrong, 1, "Fetch failed: 400"), ([True, False, False], "Fetch failed: 400"))
+        self.assertEqual(self.judge("bitwarden", absent, 1, "")[0], [False] * 3)
+
+    def test_the_install_command_is_only_for_a_container(self):
+        vault = registry.vault
+        with patch.object(vault.platform, "system", return_value="Linux"), \
+                patch.object(vault.platform, "machine", return_value="x86_64"), \
+                patch.object(vault.Path, "home", return_value=Path("/data dir")):
+            with patch.dict(vault.os.environ, PATH="/bin:/data dir/.local/bin"):
+                self.assertIn("_amd64_", vault.install_op())
+                self.assertIn("'/data dir/.local/bin/op'", vault.install_op())
+            with patch.dict(vault.os.environ, PATH="/bin"):
+                self.assertIsNone(vault.install_op())
+
+
 class StoreTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -147,7 +198,7 @@ class LayerTest(unittest.TestCase):
         may = {
             None: {"pm_ping"},
             CEO: {"pm_ping", "list_projects", "get_project", "list_roles", "ask_owner", "propose_project", "update_brief",
-                  "propose_role", "update_role"},
+                  "propose_role", "update_role", "start_vault_setup"},
             MANAGER: {"pm_ping", "list_projects", "get_project", "ask_owner", "submit_plan", "report_status",
                       "submit_result", "request_access"},
         }
@@ -156,6 +207,7 @@ class LayerTest(unittest.TestCase):
         examples = {
             "propose_role": {"name": "New", **role}, "update_role": {"role": "reviewer", **role},
             "request_access": {"path": self.home + "/workspace/company", "mode": "read", "reason": "R"},
+            "start_vault_setup": {"provider": "bitwarden"},
             "get_project": {"project": "alpha"}, "ask_owner": QUESTION, "submit_plan": {"plan": "1."},
             "propose_project": {"name": "New", "goal": "G", "brief": "B"}, "report_status": {"summary": "Fine."},
             "update_brief": {"project": "alpha", "brief": "B"}, "submit_result": {"summary": "Done."},
@@ -167,6 +219,7 @@ class LayerTest(unittest.TestCase):
         self.be(CEO)
         self.call("propose_role", {"name": "Reviewer", **role})
         store.answer_request(self.path, 2, "approved")
+        store.save_vault_check(self.path, "bitwarden", True)
         for role, allowed in may.items():
             if role is None:
                 store.remove_agent(self.path, self.agent)
@@ -178,6 +231,27 @@ class LayerTest(unittest.TestCase):
                     refused = "error" in self.call(entry.name, arguments)
                     self.assertEqual(refused, entry.name not in allowed)
                     self.assertEqual(self.last()["outcome"], "refused" if refused else "ok")
+
+    def test_without_a_vault_there_is_no_proposal(self):
+        self.be(MANAGER, "alpha")
+        self.assertNotIn("vault", self.call("list_projects"))
+        self.be(CEO)
+        wanted = {"name": "New", "goal": "G", "brief": "B"}
+        self.assertIn("start_vault_setup", self.call("propose_project", wanted)["error"])
+        self.assertIn("No vault", self.call("list_projects")["vault"])
+        self.assertEqual(store.list_requests(self.path), [])
+        self.assertEqual(self.call("start_vault_setup", {"provider": "onepassword"})["ok"], True)
+        self.assertIn("error", self.call("propose_project", wanted))  # opening the window is not enough
+        self.assertIsNone(store.save_vault_check(self.path, "onepassword", False))
+        self.assertIn("error", self.call("propose_project", wanted))
+        # The chat that asked hears about it, once.
+        self.assertEqual(store.save_vault_check(self.path, "onepassword", True), {"agent": self.agent, "session_id": "s1"})
+        self.assertIsNone(store.save_vault_check(self.path, "onepassword", True))
+        self.assertNotIn("vault", self.call("list_projects"))
+        store.save_vault_check(self.path, "bitwarden", False)  # trying the other one breaks nothing
+        self.assertIn("request", self.call("propose_project", wanted))
+        store.save_vault_check(self.path, "onepassword", False)
+        self.assertIn("error", self.call("propose_project", wanted))
 
     def test_a_manager_calling_a_ceo_tool_is_refused_and_logged(self):
         self.be(MANAGER, "alpha")
@@ -341,6 +415,11 @@ class RequestTest(unittest.TestCase):
             self.assertIn("subagent", host.call_tool("ask_owner", QUESTION).message)
         self.assertEqual(store.list_requests(self.path), [])
 
+    def test_the_message_about_the_vault_is_no_answer_of_the_owner(self):
+        self.ask()
+        self.assertIsNone(self.turn(store.VAULT_MESSAGE))
+        self.assertEqual(self.row()["status"], "needs_you")
+
     def test_the_order_of_the_list(self):
         for subject, priority in (("a", "normal"), ("b", "urgent"), ("c", "high"), ("d", "urgent"), ("e", "urgent")):
             self.ask(subject=subject, priority=priority)
@@ -451,6 +530,7 @@ class RequestTest(unittest.TestCase):
 
     def test_a_proposal_creates_nothing_and_needs_the_setup(self):
         store.set_agent(self.path, self.agent, CEO)
+        store.save_vault_check(self.path, "bitwarden", True)
         wanted = {"name": "Beta", "goal": "Grow", "brief": "# Goal"}
         self.assertIn("already a project", self.tool("propose_project", **{**wanted, "name": "ALPHA"})["error"])
         self.tool("propose_project", **wanted)
@@ -468,6 +548,7 @@ class RequestTest(unittest.TestCase):
 
     def test_a_setup_is_saved_completely_or_not_at_all(self):
         store.set_agent(self.path, self.agent, CEO)
+        store.save_vault_check(self.path, "bitwarden", True)
         self.tool("propose_project", name="Beta", goal="Grow", brief="B")
         setup = store.begin_setup(self.path, 1, "beta", self.agent, "soul")  # this agent already has a role
         with self.assertRaises(sqlite3.IntegrityError):

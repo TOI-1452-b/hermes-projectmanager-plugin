@@ -18,7 +18,7 @@ from typing import Literal
 
 from hermes_sdk import Plugin, ToolCall, ToolError
 
-from .dashboard import projects, roles, store
+from .dashboard import projects, roles, store, vault
 from .dashboard.roles import CEO, PROJECT_MANAGER
 
 logger = logging.getLogger(__name__)
@@ -27,6 +27,8 @@ SUBJECT_LIMIT = 160
 NAME_LIMIT = 60
 REPORT_LIMIT = 500
 ROLE_TEXT_LIMIT = 4000
+NO_VAULT = ("No vault is connected, so there can be no new project yet. Ask the owner whether they use 1Password or "
+            "Bitwarden, then call start_vault_setup.")
 ACCESS_IN_WORDS = {"read": "Read", "read-write": "Read and write"}
 
 
@@ -78,7 +80,22 @@ def pm_ping(caller: Caller) -> dict:
 def list_projects(caller: Caller) -> dict:
     """List the Pm-ai-hub projects you may see, each with its Project Manager. The CEO sees every
     project, a Project Manager only its own. These are not Hermes' own coding projects."""
-    return {"projects": [_for_agent(row) for row in store.list_projects(caller.database, only=caller.scope)]}
+    found = {"projects": [_for_agent(row) for row in store.list_projects(caller.database, only=caller.scope)]}
+    if caller.role == CEO and not store.vault(caller.database)["connected"]:
+        found["vault"] = NO_VAULT
+    return found
+
+
+def start_vault_setup(caller: Caller, provider: Literal["onepassword", "bitwarden"]) -> dict:
+    """Open the window in the Webapp that guides the owner to connect a vault, 1Password or Bitwarden. Projects stay
+    locked until one is connected. Ask the owner first which of the two they use. You never need the token: the owner
+    types it into Hermes' own command, not into the chat."""
+    if caller.session_id and not caller.subagent:
+        store.await_vault(caller.database, caller.agent, caller.session_id)
+    caller.announce("vault.setup", {"provider": provider})
+    return {"ok": True, "next": f"The window for {vault.NAMES[provider]} opens in the Webapp. If the owner does not see "
+                                "it: Company Projects, button Connect a vault. Tell the owner to follow the steps there "
+                                "and to press Check again, then end your turn. You get a message when the check passed."}
 
 
 def get_project(caller: Caller, project: str | None = None) -> dict:
@@ -113,6 +130,8 @@ def propose_project(caller: Caller, name: str, goal: str, brief: str) -> dict:
     goal: what the owner wants to achieve, in one sentence.
     brief: the full brief in Markdown with Goal, Result, Done when, Limits and Open points. The Project Manager
     works from this text alone."""
+    if not store.vault(caller.database)["connected"]:
+        raise Refused(NO_VAULT)
     name, goal, brief = " ".join(name.split()), " ".join(goal.split()), brief.strip()
     if not name or not goal or not brief:
         raise Refused("Give a name, a goal and a brief.")
@@ -348,6 +367,7 @@ TOOLS = (
           grantable=True),
     Entry(get_project, "Read one Pm-ai-hub project", roles=frozenset({CEO, PROJECT_MANAGER}), grantable=True),
     Entry(propose_project, "Propose a new project to the owner", roles=frozenset({CEO}), needs_owner=True, changes=True),
+    Entry(start_vault_setup, "Open the window that guides the owner to connect a vault", roles=frozenset({CEO})),
     Entry(update_brief, "Replace the brief of a project", roles=frozenset({CEO}), changes=True),
     Entry(submit_plan, "Send the plan for your project to the owner", roles=frozenset({PROJECT_MANAGER}),
           needs_owner=True, changes=True),

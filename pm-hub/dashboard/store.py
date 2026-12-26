@@ -122,6 +122,16 @@ CREATE TABLE IF NOT EXISTS grants (
     ends_at INTEGER,
     revoked_at INTEGER
 );
+
+-- The last check of the vault, at most one row. session_id: the chat of the CEO that waits for a check to pass.
+CREATE TABLE IF NOT EXISTS vault (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    connected INTEGER NOT NULL DEFAULT 0,
+    provider TEXT,
+    checked_at INTEGER,
+    agent TEXT,
+    session_id TEXT
+);
 """
 
 _PURPOSES = "purpose IN ('project', 'plan', 'result', 'role', 'access')"
@@ -487,6 +497,48 @@ def revoke_grant(path: Path, request: int) -> bool:
     with _open(path) as connection:
         return bool(connection.execute("UPDATE grants SET revoked_at = ? WHERE request = ? AND granted_at IS NOT NULL"
                                        " AND revoked_at IS NULL", (_now(), request)).rowcount)
+
+
+def vault(path: Path) -> dict:
+    """Whether a vault passed its last check, which one and when."""
+    if not path.exists():
+        return {"connected": False, "provider": None, "checked_at": None}
+    with _open(path) as connection:
+        row = connection.execute("SELECT connected, provider, checked_at FROM vault").fetchone()
+        return {**dict(row), "connected": bool(row["connected"])} if row else {
+            "connected": False, "provider": None, "checked_at": None}
+
+
+def await_vault(path: Path, agent: str, session_id: str) -> None:
+    """Remember the chat that wants to hear when a vault is connected."""
+    with _open(path) as connection:
+        connection.execute("INSERT INTO vault (id, agent, session_id) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET"
+                           " agent = excluded.agent, session_id = excluded.session_id", (agent, session_id))
+
+
+def save_vault_check(path: Path, provider: str, passed: bool) -> dict | None:
+    """Save a check. Returns the chat to tell about a new connection: the one that waits, else the CEO's own."""
+    with _open(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("INSERT OR IGNORE INTO vault (id) VALUES (1)")
+        before = connection.execute("SELECT * FROM vault").fetchone()
+        if not passed:
+            # Trying the other vault does not disconnect the one that works.
+            connection.execute("UPDATE vault SET connected = 0, checked_at = ? WHERE provider = ?", (_now(), provider))
+            return None
+        connection.execute("UPDATE vault SET connected = 1, provider = ?, checked_at = ?, agent = NULL, session_id = NULL",
+                           (provider, _now()))
+        if before["session_id"]:
+            return {"agent": before["agent"], "session_id": before["session_id"]}
+        if before["connected"]:
+            return None
+        ceo = connection.execute("SELECT agent, chat_session AS session_id FROM agents WHERE role = 'ceo'"
+                                 " AND started_at IS NOT NULL").fetchone()
+        return dict(ceo) if ceo else None
+
+
+VAULT_MESSAGE = ("Message from Pm-ai-hub: a vault is connected and Hermes' test read passed. Projects are unlocked. Tell "
+                 "the owner in one sentence, then continue with what they wanted.")
 
 
 def deliver_request(path: Path, request: int) -> dict | None:

@@ -6,7 +6,7 @@ import { test } from 'node:test'
 const source = await readFile(new URL('../pm-hub/desktop/plugin.js', import.meta.url), 'utf8')
 
 const sdk = `
-export const Badge = 'Badge', Button = 'Button', ConfirmDialog = 'ConfirmDialog', RowButton = 'RowButton'
+export const Badge = 'Badge', Button = 'Button', ConfirmDialog = 'ConfirmDialog', RowButton = 'RowButton', CopyButton = 'CopyButton'
 export const Dialog = 'Dialog', DialogContent = 'DialogContent', DialogHeader = 'DialogHeader', DialogTitle = 'DialogTitle'
 export const Input = 'Input', Textarea = 'Textarea', SearchField = 'SearchField'
 export const DropdownMenu = 'DropdownMenu', DropdownMenuContent = 'DropdownMenuContent'
@@ -252,7 +252,7 @@ const proposal = changes => row(7, { purpose: 'project', project: null, project_
 const start = { agent: 'pm-x', title: 'Project chat', cwd: '/x', message: 'Go', submission_id: 'go' }
 
 /** The backend and Hermes, as far as creating an agent goes. `fail` is the step that breaks. */
-function setupWorld({ fail, setup } = {}) {
+function setupWorld({ fail, setup, vault } = {}) {
   const steps = []
   let exists = false
   const step = (name, answer) => {
@@ -261,6 +261,8 @@ function setupWorld({ fail, setup } = {}) {
     return answer
   }
   const rest = async (path, options) => {
+    if (path === '/vault') return { connected: vault !== 'none', provider: 'bitwarden' }
+    if (path === '/vault/check') return step('vault', { read: vault !== 'broken', detail: 'Token revoked.' })
     if (!options) return { requests: [], projects: [] }
     if (path === '/setups') return step('begin', { id: 4, agent: 'pm-x', soul: 'S', description: 'D' })
     if (path.endsWith('/files')) return step('files', {})
@@ -279,6 +281,7 @@ function setupWorld({ fail, setup } = {}) {
       return steps.push('failed')
     }
     if (name === 'notifyError' || name === 'notify') return steps.push(name)
+    if (params?.argv?.includes('secrets')) return step(`secrets ${params.argv.at(-1)}`, { code: 0, output: 'O' })
     const answer = step(name === 'request' ? method : name, { code: 0, output: '', ...(method === 'session.create' && { stored_session_id: 's9' }) })
     if (method === 'profiles.create') exists = true
     return answer
@@ -297,6 +300,7 @@ test('approving a proposal creates the agent, saves last, then sends the answer 
   const world = setupWorld()
   await press(world, 'Approve')
   assert.deepEqual(world.steps.filter(step => step !== 'notify'), [
+    'secrets status', 'secrets sync', 'vault',
     'begin', 'profiles.create', 'files', 'profiles.configure', 'cli.exec', 'cli.exec', 'plugins.manage', 'finish',
     'prompt.submit', 'session.create', 'chat false', 'prompt.submit', 'chat true'
   ])
@@ -313,10 +317,20 @@ for (const fail of ['profiles.create', 'files', 'cli.exec', 'plugins.manage', 'f
   })
 }
 
+for (const [vault, said] of [['none', /Connect a vault first/], ['broken', /cannot read from Bitwarden any more\. Token revoked/]]) {
+  test(`with the vault "${vault}" an approval creates nothing`, async () => {
+    const world = setupWorld({ vault })
+    await press(world, 'Approve')
+    assert.ok(!world.steps.includes('begin'))
+    assert.equal(world.steps.at(-1), 'failed')
+    assert.match(globalThis.shown, said)
+  })
+}
+
 test('an interrupted setup is cleaned up before the next try', async () => {
   const world = setupWorld({ setup: { id: 3, late: true } })
   await press(world, 'Approve')
-  assert.deepEqual(world.steps.filter(step => step !== 'notify').slice(0, 2), ['undo', 'begin'])
+  assert.deepEqual(world.steps.filter(step => step !== 'notify').slice(0, 5), ['undo', 'secrets status', 'secrets sync', 'vault', 'begin'])
 })
 
 test('a running setup offers no buttons', () => {
@@ -370,6 +384,52 @@ test('a project page shows its own requests, brief and files', async () => {
   const drawn = JSON.stringify(projects(answer))
   assert.match(drawn, /Subject 1.*THE BRIEF.*a\/b\.md.*2 KB/)
   assert.doesNotMatch(drawn, /Subject 2/)
+})
+
+const locked = { connected: false, provider: null, checked_at: null }
+
+test('without a vault the page says so, and Check again unlocks it and tells the CEO', async () => {
+  const tell = { agent: 'ceo', session_id: 's1', message: 'CONNECTED', submission_id: 'v1' }
+  const rest = async (path, options) =>
+    path === '/vault/check' ? (assert.deepEqual(options.body, { provider: 'bitwarden', status: 'status', sync_code: 0, sync: 'sync' }),
+      { installed: true, connected: true, read: true, detail: '', tell }) : { requests: [], projects: [] }
+  const { called, projects } = load({ rest, call: (name, method, params) => ({ code: 0, output: params?.argv?.at(-1) }) })
+  assert.equal(button(projects({ vault: { ...locked, connected: true, provider: 'bitwarden', checked_at: 0 } }), 'Connect a vault').length, 0)
+  const page = projects({ vault: locked })
+  assert.match(JSON.stringify(page), /Connect a vault first/)
+  button(page, 'Connect a vault')[0].props.onClick()
+  let open = projects({ vault: locked })
+  assert.match(JSON.stringify(open), /onepassword token.*○ Tool installed/)
+  all(open, node => node.type === 'SegmentedControl')[0].props.onChange('bitwarden')
+  open = projects({ vault: locked })
+  assert.match(JSON.stringify(open), /secrets bitwarden setup/)
+  assert.equal(all(open, node => ['Input', 'Textarea', 'input'].includes(node.type)).length, 0) // no place for a token
+  await button(open, 'Check again')[0].props.onClick()
+  assert.match(JSON.stringify(projects({ vault: locked })), /✓ Test read passed.*Projects are unlocked/)
+  assert.deepEqual(called.filter(([, method]) => method === 'cli.exec').map(call => call[2].argv.slice(0, 4)),
+    Array(2).fill(['-p', 'default', 'secrets', 'bitwarden']))
+  assert.equal(called.find(([, method]) => method === 'prompt.submit')[2].text, 'CONNECTED')
+  button(projects({ vault: locked }), 'Close')[0].props.onClick()
+  assert.equal(all(projects({ vault: locked }), node => node.type === 'Dialog').length, 0)
+})
+
+test('a failed check shows which step is missing and what Hermes said', async () => {
+  const rest = async path => (path === '/vault/check' ? { installed: true, connected: false, read: false, detail: 'No token.', tell: null } : {})
+  const { projects } = load({ rest, call: () => ({ code: 1, output: '' }) })
+  button(projects({ vault: locked }), 'Connect a vault')[0].props.onClick()
+  await button(projects({ vault: locked }), 'Check again')[0].props.onClick()
+  const page = projects({ vault: locked })
+  assert.match(JSON.stringify(page), /✓ Tool installed.*✗ Vault connected.*✗ Test read passed.*No token\./)
+  button(page, 'Close')[0].props.onClick()
+})
+
+test('the CEO can open the vault window from any page', () => {
+  const { called, listeners, projects } = load()
+  listeners['plugin.pm-hub.vault.setup']({ payload: { provider: 'bitwarden' } })
+  assert.deepEqual(called.at(-1), ['navigate', '/company-projects'])
+  const page = projects({ vault: locked })
+  assert.match(JSON.stringify(page), /secrets bitwarden setup/)
+  button(page, 'Close')[0].props.onClick()
 })
 
 test('an agent that never started can be started', async () => {

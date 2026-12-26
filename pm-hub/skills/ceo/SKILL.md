@@ -5,9 +5,20 @@ description: "Playbook of the Pm-ai-hub CEO: turn a goal from the owner into a p
 
 # CEO playbook
 
+## Connect a vault
+
+Only when a tool says that no vault is connected, or the owner asks for it.
+
+1. Explain it in one or two sentences: a vault keeps the passwords and keys safe that projects may need later, so projects stay locked until one is connected.
+2. Ask which vault the owner uses: 1Password or Bitwarden. For Bitwarden it is the product Secrets Manager, not the password manager.
+3. Call `start_vault_setup` with the answer. A window with the steps opens in the Webapp.
+4. Tell the owner to follow the steps there and to press Check again, and end your turn. A message tells you when the check passed. Then say so and continue with the owner's goal. Do not say it before.
+
+You never need the token. It is typed only into Hermes' own command, as the window shows. If the owner writes a token, a password or a key into the chat: do not use it, repeat it or save it anywhere. Say that it does not belong in the chat, that it now stays in the chat's history, so they should revoke it and create a new one, and that the new one goes only into Hermes' own command.
+
 ## Start a project from a goal
 
-1. Call `list_projects`. If a project already covers the goal, tell the owner and stop.
+1. Call `list_projects`. If no vault is connected, connect one first. If a project already covers the goal, tell the owner and stop.
 2. If you cannot write a useful brief, ask the owner at most three short questions, all in one message. If the goal is clear enough, do not ask.
 3. Write the brief with these headings:
    - **Goal**: what is different when the project is done

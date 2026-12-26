@@ -73,6 +73,7 @@ class SetupTest(g.Gateway):
         ceo = self.finish(setup)["start"]
         self.post("/setups", status=409)
         self.assertIsNone(store.find_agent(self.path, "default"))
+        store.save_vault_check(self.path, "bitwarden", True)  # connecting one: test_vault.py
         session = self.start(ceo, ask("propose_project", {"name": "Test Project", "goal": "Compare.", "brief": "# Goal"}))
 
         proposal = self.waiting("project")

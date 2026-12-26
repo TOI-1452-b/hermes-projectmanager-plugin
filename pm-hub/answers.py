@@ -40,6 +40,10 @@ def turn_starts(ctx: HookContext, event: TurnInput) -> AddContext | None:
     path = store.database(ctx.services.profile_home)
     message = str(event.user_message)
 
+    # The page sent it, not the owner, so it answers nothing.
+    if store.VAULT_MESSAGE in message:
+        return None
+
     # An answer the page sent. Hermes can put several waiting messages into one turn.
     sent = [r for r in requests if r["status"] == "with_pm" and store.answer_message(r) in message]
     if sent:

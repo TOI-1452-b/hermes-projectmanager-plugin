@@ -23,6 +23,7 @@ def _load(name: str):
 store = _load("store")
 projects = _load("projects")
 roles = _load("roles")
+vault = _load("vault")
 
 # An answer waits while the agent is still busy, and gets lost if the page closes before sending it.
 # After this long the page offers to send it again. A second copy never runs twice.
@@ -48,6 +49,15 @@ class Setup(BaseModel):
 
 class RoleVersion(BaseModel):
     version: str
+
+
+class VaultCheck(BaseModel):
+    """What Hermes' own commands printed. Read here and not saved."""
+
+    provider: Literal["onepassword", "bitwarden"]
+    status: str
+    sync_code: int
+    sync: str
 
 
 class Chat(BaseModel):
@@ -146,6 +156,7 @@ class Backend:
             ceo = next((row for row in agents.values() if row["role"] == "ceo"), None)
             setup = next((row for row in store.list_setups(path) if row["request"] is None), None)
             return {
+                "vault": store.vault(path),
                 "ceo": ceo and {**ceo, "start": _first_message(home(), ceo)},
                 "setup": setup and setup_state(setup),
                 "projects": [{**row, "start": row["project_manager"] and
@@ -183,6 +194,18 @@ class Backend:
                 raise HTTPException(409, "This access was already revoked.")
             announce("projects.changed")
             return {"ok": True}
+
+        @router.get("/vault")
+        def vault_state() -> dict:
+            return {**store.vault(database()), "install_op": vault.install_op()}
+
+        @router.post("/vault/check")
+        def vault_check(body: VaultCheck) -> dict:
+            result = vault.judge(body.provider, body.status, body.sync_code, body.sync)
+            tell = store.save_vault_check(database(), body.provider, result["read"])
+            announce("projects.changed")
+            return {**result, "tell": tell and {
+                **tell, "message": store.VAULT_MESSAGE, "submission_id": f"pm-hub-vault-{time.time_ns()}"}}
 
         @router.get("/roles")
         def role_list() -> dict:
@@ -238,6 +261,8 @@ class Backend:
                 proposal = store.find_proposal(path, body.request)
                 if proposal is None:
                     raise HTTPException(409, "This proposal already has an answer.")
+                if not store.vault(path)["connected"]:
+                    raise HTTPException(409, "Connect a vault first. You can do that under Company Projects.")
                 known = {row["project"] for row in store.list_projects(path)}
                 slug = projects.free_name(projects.short_name(proposal["name"]), lambda name:
                                           name in known or projects.folder(home(), name).exists())

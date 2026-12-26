@@ -8,6 +8,7 @@ import {
   Badge,
   Button,
   ConfirmDialog,
+  CopyButton,
   Dialog,
   DialogContent,
   DialogHeader,
@@ -567,11 +568,158 @@ async function limit({ agent, folder, toolsets_off: off }) {
   await configure(agent, 'set', 'terminal.cwd', folder)
 }
 
+// --- the vault --------------------------------------------------------------------------------------
+
+const VAULT = ['pm-hub', 'vault']
+const VAULT_NAME = { onepassword: '1Password', bitwarden: 'Bitwarden' }
+const CHECKS = { installed: 'Tool installed', connected: 'Vault connected', read: 'Test read passed' }
+
+/** Let Hermes read from the vault, and save whether that worked. It changes nothing in the vault, and neither the
+ *  token nor a secret's value is in what Hermes prints. */
+async function checkVault(rest, provider) {
+  const run = command =>
+    host.request('cli.exec', { argv: ['-p', 'default', 'secrets', provider, command] }, CREATE_TIMEOUT_MS)
+  const [status, sync] = await Promise.all([run('status'), run('sync')])
+  const result = await post(rest, '/vault/check', {
+    provider,
+    status: status.output,
+    sync_code: sync.code,
+    sync: sync.output
+  })
+
+  if (result.tell) {
+    await deliver({ agent: result.tell.agent, delivery: result.tell, session_id: result.tell.session_id }).catch(() =>
+      host.notify({ kind: 'warning', message: 'The vault is connected, but the CEO did not get the message. Tell the CEO in the chat.' })
+    )
+  }
+
+  return result
+}
+
+function Command({ text }) {
+  return jsxs('div', {
+    className: 'flex items-center gap-2 rounded bg-(--ui-bg-secondary) px-2 py-1',
+    children: [
+      jsx('code', { className: 'min-w-0 flex-1 whitespace-pre-wrap wrap-anywhere text-xs', children: text }),
+      jsx(CopyButton, { appearance: 'icon', label: 'Copy', text })
+    ]
+  })
+}
+
+const HERMES = 'hermes -p default secrets'
+
+/** What the owner does, step by step: a text, and the command that belongs to it. */
+function vaultSteps(provider, install) {
+  const terminal = [
+    'Open Hermes in a second browser tab and press Ctrl+` there. A terminal opens. Run the lines below in it, one after the other.'
+  ]
+
+  if (provider === 'bitwarden') {
+    return [
+      ['In Bitwarden, open Secrets Manager. Create a project with one secret in it, and a machine account that can read this project. Create an access token for the machine account.'],
+      terminal,
+      ['Connect it. Hermes asks for the token, your region and the project.', `${HERMES} bitwarden setup`]
+    ]
+  }
+
+  return [
+    ['In 1Password, create a vault named Hermes with one login named Test, with any password. Then create a service account that can read this vault, and copy its token.'],
+    terminal,
+    install
+      ? ['Install the tool of 1Password, if it is missing in the list below.', install]
+      : ['Install the 1Password CLI, if it is missing in the list below: developer.1password.com/docs/cli/get-started'],
+    ['Hermes asks for the token. Paste it there.', `${HERMES} onepassword token`],
+    ['Switch it on.', `${HERMES} onepassword setup`],
+    ['Tell Hermes what to read for the test.', `${HERMES} onepassword set PM_HUB_VAULT_TEST "op://Hermes/Test/password"`]
+  ]
+}
+
+function VaultDialog({ onClose, onProvider, provider, refresh, rest }) {
+  const [busy, setBusy] = useState(false)
+  const [checked, setChecked] = useState(null)
+  const { data } = useQuery({ queryKey: VAULT, queryFn: () => rest('/vault') })
+  const result = checked?.provider === provider ? checked : null
+
+  const check = async () => {
+    setBusy(true)
+    await attempt(async () => setChecked({ provider, ...(await checkVault(rest, provider)) }))
+    setBusy(false)
+    await refresh()
+  }
+
+  return jsx(Dialog, {
+    onOpenChange: open => open || onClose(),
+    open: true,
+    children: jsxs(DialogContent, {
+      children: [
+        jsx(DialogHeader, { children: jsx(DialogTitle, { children: 'Connect a vault' }) }),
+        jsx(SegmentedControl, {
+          onChange: onProvider,
+          options: Object.entries(VAULT_NAME).map(([id, label]) => ({ id, label })),
+          sizing: 'content',
+          value: provider
+        }),
+        jsx('p', {
+          className: 'text-sm',
+          children: 'Type the token only into the Hermes terminal, never into a chat. This window never asks for it.'
+        }),
+        jsx('ol', {
+          className: 'flex list-decimal flex-col gap-2 overflow-auto pl-5 text-sm',
+          // Only the steps scroll, so that the checklist and the button stay in view.
+          style: { maxHeight: '38vh' },
+          tabIndex: 0,
+          children: vaultSteps(provider, data?.install_op).map(([text, command], index) =>
+            jsxs('li', { children: [text, command ? jsx(Command, { text: command }) : null] }, index)
+          )
+        }),
+        jsx('ul', {
+          'aria-label': 'Checklist',
+          className: 'flex flex-col gap-1 text-sm',
+          role: 'status',
+          children: Object.entries(CHECKS).map(([key, label]) =>
+            jsx('li', { children: `${result ? (result[key] ? '✓' : '✗') : '○'} ${label}` }, key)
+          )
+        }),
+        result?.read ? jsx('p', { className: 'text-sm', children: `${VAULT_NAME[provider]} is connected. Projects are unlocked.` }) : null,
+        result && !result.read
+          ? jsx('p', { className: 'text-sm wrap-anywhere text-(--ui-text-secondary)', children: result.detail || 'Hermes gave no reason.' })
+          : null,
+        jsxs('div', {
+          className: 'flex justify-end gap-2',
+          children: [
+            jsx(Button, { onClick: onClose, size: 'sm', variant: 'secondary', children: 'Close' }),
+            jsx(Button, { disabled: busy, onClick: check, size: 'sm', children: busy ? 'Checking…' : 'Check again' })
+          ]
+        })
+      ]
+    })
+  })
+}
+
+/** Creating a project needs a vault that works now, not only one that worked once. */
+async function needVault(rest) {
+  const { connected, provider } = await rest('/vault')
+  const result = connected ? await checkVault(rest, provider) : null
+
+  if (!result?.read) {
+    throw new SetupError(
+      'create the project',
+      connected
+        ? `Hermes cannot read from ${VAULT_NAME[provider]} any more. ${result.detail} Open Company Projects and connect the vault again.`
+        : 'Connect a vault first. You can do that under Company Projects.'
+    )
+  }
+}
+
 /** Create the Project Manager of an approved proposal, or the CEO when there is no request. Only the last
  *  step saves the project and the approval, so a failure before it can be undone completely. */
 async function setUp(rest, { leftover, request = null }) {
   if (leftover) {
     await undoSetup(rest, leftover)
+  }
+
+  if (request) {
+    await needVault(rest)
   }
 
   const setup = await post(rest, '/setups', { request })
@@ -877,7 +1025,39 @@ function ProjectPage({ inbox, onArchive, onBack, onRevoke, onStart, project, res
   })
 }
 
+// The vault window: which vault it shows, or null when it is closed. Kept outside the page, because the CEO can
+// open it while another page is shown.
+let vaultWindow = null
+let showVaultWindow = () => undefined
+
+function VaultBar({ onOpen, vault }) {
+  if (vault.connected) {
+    return jsxs('div', {
+      className: 'flex items-center gap-2 text-xs text-(--ui-text-tertiary)',
+      children: [
+        `Vault: ${VAULT_NAME[vault.provider]}, checked ${formatAgo(vault.checked_at, AGO)}`,
+        jsx(Button, { onClick: () => onOpen(vault.provider), size: 'xs', variant: 'secondary', children: 'Check' })
+      ]
+    })
+  }
+
+  return jsxs('section', {
+    className: 'flex flex-wrap items-center gap-3 rounded border border-(--ui-stroke-secondary) p-3 text-sm',
+    children: [
+      jsxs('div', {
+        className: 'min-w-0 flex-1',
+        children: [
+          jsx('h2', { className: 'font-semibold', children: 'Connect a vault first' }),
+          quiet('New projects stay locked until Hermes can read from your 1Password or Bitwarden.')
+        ]
+      }),
+      jsx(Button, { onClick: () => onOpen(vault.provider || 'onepassword'), size: 'sm', children: 'Connect a vault' })
+    ]
+  })
+}
+
 function ProjectsPage({ load, refresh, rest }) {
+  const [vaultOpen, setVaultOpen] = useState(vaultWindow)
   const [open, setOpen] = useState(null)
   const [archived, setArchived] = useState('active')
   const [busy, setBusy] = useState(false)
@@ -907,6 +1087,13 @@ function ProjectsPage({ load, refresh, rest }) {
     setBusy(false)
     await refresh()
   }
+
+  const openVault = provider => {
+    vaultWindow = provider
+    setVaultOpen(provider)
+  }
+
+  showVaultWindow = setVaultOpen
 
   const project = data?.projects.find(row => row.project === open)
   let body
@@ -949,6 +1136,7 @@ function ProjectsPage({ load, refresh, rest }) {
             jsx(CeoBar, { busy, ceo: data.ceo, onCreate: createCeo, onStart: start, setup: data.setup })
           ]
         }),
+        data.vault ? jsx(VaultBar, { onOpen: openVault, vault: data.vault }) : null,
         shown.length
           ? jsx('ul', {
               children: shown.map(row => jsx(ProjectLine, { onOpen: setOpen, project: row }, row.project))
@@ -972,7 +1160,19 @@ function ProjectsPage({ load, refresh, rest }) {
 
   return jsxs('div', {
     className: 'flex h-full flex-col gap-5 overflow-auto p-6',
-    children: [data && isError ? jsx(OutOfDate, {}) : null, body]
+    children: [
+      data && isError ? jsx(OutOfDate, {}) : null,
+      body,
+      vaultOpen
+        ? jsx(VaultDialog, {
+            onClose: () => openVault(null),
+            onProvider: openVault,
+            provider: vaultOpen,
+            refresh,
+            rest
+          })
+        : null
+    ]
   })
 }
 
@@ -1216,6 +1416,12 @@ export default {
     ctx.onEvent('plugin.pm-hub.requests.changed', refresh)
     ctx.onEvent('plugin.pm-hub.projects.changed', () => {
       void queryClient.invalidateQueries({ queryKey: PROJECTS })
+    })
+    // The CEO asked for the window.
+    ctx.onEvent('plugin.pm-hub.vault.setup', event => {
+      vaultWindow = event?.payload?.provider in VAULT_NAME ? event.payload.provider : 'onepassword'
+      showVaultWindow(vaultWindow)
+      host.navigate(PROJECTS_PATH)
     })
     ctx.setInterval(refresh, POLL_MS)
     void refresh()
