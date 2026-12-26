@@ -36,7 +36,11 @@ When the hook fails, Hermes refuses the call. An agent without a role in Pm-ai-h
 
 ## How does an existing agent get its role?
 
-Each agent row keeps the version of the role it was set up with. When the page loads, agents with an older version get the current text and settings. When the Role Hub opens, it also compares the settings themselves, puts back what was changed and tells the owner.
+Each agent row keeps the version of the role it was set up with. When the page loads, agents with an older version get the current text and settings. The version also changes with every release of the plugin.
+
+Hermes keeps the plugin's code in memory for each agent on its own. Switching the plugin off and on reloads it only for the agent that is selected. So after an update the page switches it off and on for each of our agents, and saves the new version only when Hermes confirms the reload. `tests/test_update.py` shows both: the wall is missing before, and present afterwards, also in a chat that was open.
+
+When the Role Hub opens, it also compares the settings themselves, puts back what was changed and tells the owner.
 
 ## Decisions
 

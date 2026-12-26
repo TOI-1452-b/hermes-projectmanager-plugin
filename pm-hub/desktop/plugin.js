@@ -46,7 +46,7 @@ const PINGS = ['pm-hub', 'pings']
 const POLL_MS = 15_000
 
 const LOAD_HELP =
-  'Check that the pm-hub plugin is switched on for the selected agent. After an update in the terminal, restart Hermes.'
+  'Check that the pm-hub plugin is switched on for the selected agent. After an update, switch Pm-ai-hub off and on in Hermes Market.'
 
 const CELL = 'border-b border-(--ui-stroke-secondary) px-3 py-2 text-left'
 
@@ -914,6 +914,20 @@ function ProjectsPage({ load, refresh, rest }) {
 const ROLES_PATH = '/role-hub'
 const ROLES = ['pm-hub', 'roles']
 
+/** Load the plugin's current code for one agent. Hermes keeps the code of each agent on its own, so without this an
+ *  agent would go on without the current wall after an update. "Off" alone changes only a setting. */
+async function reload(agent) {
+  const toggle = enable =>
+    host.request('plugins.manage', { action: 'toggle', name: 'pm-hub', enable, profile: agent }, CREATE_TIMEOUT_MS)
+
+  await toggle(false)
+  const done = await toggle(true)
+
+  if (!done.gateway_reloaded || done.restart_required) {
+    throw new Error(`The limits of ${agent} are not active yet. Restart Hermes.`)
+  }
+}
+
 /** Whether somebody changed what the role controls in the agent's settings. */
 async function wasChanged({ agent, soul, toolsets_off: off }) {
   const [described, setting] = await Promise.all([
@@ -925,9 +939,18 @@ async function wasChanged({ agent, soul, toolsets_off: off }) {
   return described.soul.trim() !== soul.trim() || off.some(name => !disabled.has(name))
 }
 
+// One at a time, so that no agent is switched off by one run while another one checks it.
+let applying = Promise.resolve()
+
 /** Give the agents what their role says: after an update of a role, and with `look` also after a change in the
  *  settings. The wall holds in the meantime, because it does not depend on these settings. */
-async function applyRoles(rest, look) {
+function applyRoles(rest, look) {
+  applying = applying.catch(() => undefined).then(() => applyRolesNow(rest, look))
+
+  return applying
+}
+
+async function applyRolesNow(rest, look) {
   const { agents } = await rest('/roles')
 
   for (const agent of agents) {
@@ -937,6 +960,9 @@ async function applyRoles(rest, look) {
 
     await limit(agent)
     await host.request('profiles.configure', { name: agent.agent, soul: agent.soul })
+    if (!agent.up_to_date) {
+      await reload(agent.agent)
+    }
     await post(rest, `/agents/${agent.agent}/role`, { version: agent.version })
     host.notify({
       // A warning stays until the owner closes it.
@@ -1094,6 +1120,7 @@ export default {
     })
     ctx.setInterval(refresh, POLL_MS)
     void refresh()
-    void applyRoles(ctx.rest, false).catch(() => undefined)
+    // A failure must be seen: until it works, an agent may run without the current limits.
+    void attempt(() => applyRoles(ctx.rest, false))
   }
 }

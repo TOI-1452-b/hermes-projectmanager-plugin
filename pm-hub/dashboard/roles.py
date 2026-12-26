@@ -14,6 +14,7 @@ CEO = "ceo"
 PROJECT_MANAGER = "project-manager"
 
 _TEXTS = Path(__file__).parent.parent / "roles"
+_PLUGIN = json.loads((Path(__file__).parent / "manifest.json").read_text(encoding="utf-8"))["version"]
 BUILT_IN: dict[str, dict] = json.loads((_TEXTS / "roles.json").read_text(encoding="utf-8"))
 
 # Hermes' own tools a role may use. Every other tool is refused, also one that a later Hermes adds.
@@ -87,5 +88,6 @@ def text(key: str, role: dict, folder: Path, project: str = "") -> str:
 
 
 def version(soul: str) -> str:
-    """Changes when the text or the tools of a role change, so agents that have the old ones are found."""
-    return hashlib.sha256(json.dumps([soul, TOOLSETS_OFF]).encode()).hexdigest()[:16]
+    """Changes with the text and the tools of a role, and with every version of the plugin, whose code each agent
+    has to load again. So agents that have something old are found."""
+    return hashlib.sha256(json.dumps([_PLUGIN, soul, TOOLSETS_OFF]).encode()).hexdigest()[:16]

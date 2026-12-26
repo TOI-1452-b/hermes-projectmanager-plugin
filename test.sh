@@ -44,6 +44,7 @@ check wall "$python" tests/test_wall.py -v
 check page node --test tests/page.test.mjs
 check gateway "$python" tests/test_gateway.py -v
 check channels "$python" tests/test_channels.py -v
+check update "$python" tests/test_update.py -v
 check setup "$python" tests/test_setup.py -v
 
 failed=0

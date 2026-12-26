@@ -74,8 +74,9 @@ function load({ requests = [], rest, call } = {}) {
     shown.set(item.id, item)
     return () => shown.delete(item.id)
   }
+  const answer = rest ?? (async (path, options) => (options && called.push([path, options]), data))
   plugin.register({
-    rest: rest ?? (async (path, options) => (options && called.push([path, options]), data)),
+    rest: async (path, options) => (path === '/roles' ? { agents: [], ...(await answer(path, options)) } : answer(path, options)),
     onEvent: (type, listener) => (listeners[type] = listener),
     setInterval: () => () => undefined,
     register,
@@ -418,9 +419,10 @@ for (const [name, agent, setting, soul, applied] of [
 ]) {
   test(name, async () => {
     const saved = []
+    const reloads = true
     const rest = async (path, options) => (options && saved.push([path, options.body]), { requests: [], roles, agents: [agent] })
     const call = (kind, method, params) =>
-      method === 'profiles.describe' ? { soul } : { code: 0, output: params?.argv?.includes('get') ? setting : '' }
+      method === 'profiles.describe' ? { soul } : method === 'plugins.manage' ? { gateway_reloaded: reloads } : { code: 0, output: params?.argv?.includes('get') ? setting : '' }
     const { called, shown } = load({ rest, call })
     await settled()
     called.length = saved.length = 0
@@ -434,10 +436,23 @@ for (const [name, agent, setting, soul, applied] of [
       ['-p', 'pm-x', 'config', 'set', 'agent.disabled_toolsets', '["terminal","code_execution"]'],
       ['-p', 'pm-x', 'config', 'set', 'terminal.cwd', '/x']
     ] : [])
+    const switched = called.filter(([, method]) => method === 'plugins.manage').map(call => [call[2].profile, call[2].enable])
+    assert.deepEqual(switched, agent.up_to_date ? [] : [['pm-x', false], ['pm-x', true]])
     assert.deepEqual(saved, applied ? [['/agents/pm-x/role', { version: 'v2' }]] : [])
     assert.equal(called.filter(([kind]) => kind === 'notify').length, applied ? 1 : 0)
   })
 }
+
+test('an agent that did not load the current code is reported and tried again', async () => {
+  const saved = []
+  const rest = async (path, options) =>
+    (options && saved.push(path), { requests: [], roles, agents: [holder({ up_to_date: false })] })
+  const call = (kind, method) => (method === 'plugins.manage' ? { gateway_reloaded: false } : { code: 0, output: '' })
+  const { called } = load({ rest, call })
+  await settled()
+  assert.deepEqual(saved, [])
+  assert.match(String(called.find(([kind]) => kind === 'notifyError')[1]), /pm-x are not active yet/)
+})
 
 test('colours come from the theme', () => {
   assert.doesNotMatch(source, /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i)
