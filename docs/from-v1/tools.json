@@ -1,0 +1,266 @@
+[
+  {
+    "name": "pm_hub_request_connection",
+    "description": "Ask the project owner to grant you a connection (MCP server or hosted connector app such as gmail) – or more of one you already have (write access, more tools). Connections are closed until the owner grants them; this only files a request. It never grants anything by itself. The decision is posted on your card; pm_hub_my_connections shows where you stand.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "connection": {
+          "type": "string",
+          "description": "'<kind>:<ref>', kind mcp or connector, e.g. 'connector:gmail' or 'mcp:github'"
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why the project needs it (shown to the owner)."
+        },
+        "access": {
+          "type": "string",
+          "enum": [
+            "read",
+            "write"
+          ],
+          "description": "read (default) or write."
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional tool names or patterns, e.g. ['create_issue'] or ['GMAIL_FETCH*']."
+        },
+        "read_only": {
+          "type": "boolean",
+          "description": "Deprecated: use access."
+        },
+        "project": {
+          "type": "string",
+          "description": "Project slug; only needed if you are in several projects."
+        }
+      },
+      "required": [
+        "connection",
+        "reason"
+      ]
+    }
+  },
+  {
+    "name": "pm_hub_my_connections",
+    "description": "What you may use in your project: granted connections (read or read and write, until when, whether writing calls wait for the owner's approval), your open requests and recent decisions with the owner's reason, and what else exists that you could ask for, and the project's password vault (name and state, never contents). Use it instead of guessing after a denial.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Project slug; only needed if you are in several projects."
+        }
+      }
+    }
+  },
+  {
+    "name": "pm_hub_test_connection",
+    "description": "Project connections: start the MCP server you built in <project folder>/.pm-hub/connections/<name>/ (described by connection.yaml) once in PM-Hub's sandbox – without secrets and without network – and get its real tool list, deviations from the manifest and automatic review findings. Changes nothing.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The connection's folder name [a-z0-9-]."
+        },
+        "project": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "pm_hub_submit_connection",
+    "description": "Project connections: freeze the current state of .pm-hub/connections/<name>/ as a new version and submit it for the owner's review (the project's reviewer agent gets a review card). Only a reviewed version ever runs, from a frozen copy; later changes need a new submission, the last granted version keeps running meanwhile. Secrets are entered by the owner only – declare their names in connection.yaml.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string",
+          "description": "What changed and why (shown to the owner)."
+        },
+        "project": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "pm_hub_notify",
+    "description": "Send a message to a person of your project the way that person wants to be reached (their channel, quiet hours and per-event rules are applied; a failed channel falls back to their second channel). person: 'owner' (the human you work for) or the display name / 'member:<id>' of a human project member. Anyone else is an external recipient and needs a human approval in advance.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "person": {
+          "type": "string"
+        },
+        "event": {
+          "type": "string",
+          "enum": [
+            "approval_needed",
+            "task_done",
+            "blocked",
+            "daily_summary",
+            "message"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "urgent": {
+          "type": "boolean",
+          "description": "Deliver now even during quiet hours (use sparingly)."
+        },
+        "project": {
+          "type": "string",
+          "description": "Project slug; only needed if you are in several projects."
+        }
+      },
+      "required": [
+        "person",
+        "event",
+        "text"
+      ]
+    }
+  },
+  {
+    "name": "pm_hub_create_project",
+    "description": "Create a PM-Hub project (Hermes project + kanban board, role templates copied). A change by the Chief of Staff needs the owner's approval of exactly this request: the first call answers approval_required with an approval_id; after the owner approved in PM-Hub, repeat the identical call.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Display name, e.g. 'Demo'."
+        },
+        "slug": {
+          "type": "string",
+          "description": "Optional slug [a-z0-9-], default from the name."
+        },
+        "description": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string",
+          "description": "Optional absolute project folder (must exist)."
+        },
+        "board_name": {
+          "type": "string",
+          "description": "Name of the first board (default 'Main')."
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "pm_hub_add_agent",
+    "description": "Create an agent for a project: an isolated Hermes profile '<project>-<role>-<name>' with the role's toolsets and the PM-Hub hook, added as project member. Roles: projectmanager (one per project), software_developer, operations, reviewer, or a custom role of the project. A change by the Chief of Staff needs the owner's approval of exactly this request: the first call answers approval_required with an approval_id; after the owner approved in PM-Hub, repeat the identical call.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Project slug (the Chief of Staff always passes it)."
+        },
+        "role": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "description": "1-20 characters [a-z0-9-], e.g. 'ada'."
+        }
+      },
+      "required": [
+        "project",
+        "role",
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "pm_hub_create_board",
+    "description": "Create another kanban board in a project. A change by the Chief of Staff needs the owner's approval of exactly this request: the first call answers approval_required with an approval_id; after the owner approved in PM-Hub, repeat the identical call.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Project slug (the Chief of Staff always passes it)."
+        },
+        "name": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string",
+          "description": "Optional board part of the slug [a-z0-9-]."
+        },
+        "view_mode": {
+          "type": "string",
+          "enum": [
+            "kanban",
+            "swimlane"
+          ]
+        }
+      },
+      "required": [
+        "project",
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "pm_hub_set_role",
+    "description": "Give a project member one of the project's roles (from the templates). Never 'owner'; the permissions inside a role are changed only by the owner. A change by the Chief of Staff needs the owner's approval of exactly this request: the first call answers approval_required with an approval_id; after the owner approved in PM-Hub, repeat the identical call.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Project slug (the Chief of Staff always passes it)."
+        },
+        "member": {
+          "type": "string",
+          "description": "Profile name, display name or 'member:<id>'."
+        },
+        "role": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "project",
+        "member",
+        "role"
+      ]
+    }
+  },
+  {
+    "name": "pm_hub_explain",
+    "description": "PM-Hub help texts (the same the PM-Hub UI shows) or the status of a project. No topic: the list of topics. Topics: overview, projects, experts, pm, approvals, boards, roles, enforcement, connections, contact, ceo, limits.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "topic": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project slug: members, roles, boards and open approvals."
+        }
+      }
+    }
+  }
+]

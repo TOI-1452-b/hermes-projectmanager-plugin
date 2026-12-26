@@ -1,0 +1,107 @@
+# PM-Hub built-in roles (ticket 2).
+#
+# Loaded by pm_hub/roles.py at every service start:
+#   * as read-only global templates (roles.project_id IS NULL, builtin = 1), refreshed from this file,
+#   * copied once into every project when the project is created (roles.project_id = <project>, builtin = 1).
+#     The project owner may then change a project's copy (PUT /roles/{id}/permissions); this file never
+#     overwrites a project's copy.
+#
+# Keys are fixed. "permissions: all" means every grantable catalog permission (pm_hub/permissions.py),
+# including connection.use:*. Every entry below is checked against the catalog on load.
+#
+# Behaviour of each role (pinned by tests/test_policy_engine.py::EXPECTED):
+#   * Scoped permissions narrow a full one: task.create.subtask (only cards with a parent),
+#     task.complete.own (only cards assigned to the member itself), agent.write_files.ops (only paths
+#     under <project folder>/ops/).
+#   * File/terminal permissions only ever reach paths inside the project's folders.
+#   * connection.use:* = every connection the owner granted to the project (ticket 6 adds per-grant role
+#     limits and expiry; the engine already honours them).
+#   * comms.send_external always needs a human approval on the request (ticket 6).
+#   * project.roles.manage and project.connections.manage are never grantable to agents: a role holding
+#     them can only be given to human members ("owner" is therefore human-only).
+
+roles:
+  - key: owner
+    name: Owner
+    description: >-
+      Project owner (human) – the CEO. May do everything, including changing roles/permissions and granting
+      connections. Human members only.
+    permissions: all
+
+  - key: projectmanager
+    name: Project manager
+    description: >-
+      The human's one point of contact (exactly one per project). Plans boards and cards, delegates cards only
+      to project members, manages members with work roles (no management roles) and requests connections
+      (granting stays with the owner). Reports to the owner. No terminal, no files.
+    permissions:
+      - project.view
+      - project.members.manage
+      - project.connections.request
+      - board.view
+      - board.create
+      - board.edit
+      - board.delete
+      - task.create
+      - task.create.subtask
+      - task.edit
+      - task.assign
+      - task.assign.any_member
+      - task.comment
+      - task.block
+      - task.complete
+      - task.complete.own
+      - task.archive
+      - task.request_review
+      - comms.message_human
+
+  - key: software_developer
+    name: Software developer
+    description: >-
+      Writes code in the project folder (terminal, files, git) and may build project connections that the owner
+      reviews. Comments on and blocks cards, creates only sub-tasks, completes only own cards. May not assign.
+    permissions:
+      - project.view
+      - board.view
+      - agent.run_tasks
+      - agent.read_files
+      - agent.write_files
+      - agent.git
+      - agent.use_terminal
+      - connection.develop
+      - project.connections.request
+      - task.create.subtask
+      - task.comment
+      - task.block
+      - task.complete.own
+
+  - key: operations
+    name: Operations
+    description: >-
+      Operational role: web and granted connections, reads project files, writes only under ops/.
+      Completes only own cards.
+    permissions:
+      - project.view
+      - board.view
+      - agent.run_tasks
+      - agent.web
+      - agent.read_files
+      - agent.write_files.ops
+      - connection.use:*
+      - project.connections.request
+      - task.comment
+      - task.block
+      - task.complete.own
+
+  - key: reviewer
+    name: Reviewer
+    description: >-
+      Reviews: reads boards and project files, comments, requests reviews, blocks. Writes nothing.
+    permissions:
+      - project.view
+      - board.view
+      - agent.run_tasks
+      - agent.read_files
+      - task.comment
+      - task.request_review
+      - task.block

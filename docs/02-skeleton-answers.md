@@ -94,3 +94,4 @@ Our page can do the same with `host.request('profiles.create', …)`. The Python
 
 - Back up the Hermes home before installing.
 - Two plugins named `pm-hub` cannot share one Hermes home.
+- After replacing a different plugin that was also named `pm-hub`, restart the gateway. It keeps serving the old plugin's REST routes until then, and our page cannot load. Switching the plugin off and on does not help (reproduced locally on v1.1.1). A first install, with no earlier `pm-hub`, needs no restart.
