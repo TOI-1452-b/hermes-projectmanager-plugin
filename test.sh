@@ -42,6 +42,7 @@ check doctor "${hermes[@]}" plugins doctor pm-hub --ci
 check python "$python" tests/test_plugin.py -v
 check page node --test tests/page.test.mjs
 check gateway "$python" tests/test_gateway.py -v
+check setup "$python" tests/test_setup.py -v
 
 failed=0
 for i in "${!names[@]}"; do

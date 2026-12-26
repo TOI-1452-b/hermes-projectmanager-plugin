@@ -70,6 +70,16 @@ class StoreTest(unittest.TestCase):
         store.add_project(path, "alpha", "Alpha")
         self.assertEqual(len(store.list_pings(path)), 1)
 
+    def test_a_database_from_version_0_3_gets_the_new_columns(self):
+        path = store.database(self.root)
+        path.parent.mkdir(parents=True)
+        with patch.object(store, "_ADDED", {}):
+            store.list_agents(path)
+        with sqlite3.connect(path) as old:
+            old.execute("INSERT INTO projects (slug, name, created_at) VALUES ('alpha', 'Alpha', 1)")
+        old.close()
+        self.assertEqual(store.list_projects(path)[0]["status"], "planning")
+
     def test_one_ceo_one_manager_per_project_and_only_real_projects(self):
         path = store.database(self.root)
         store.add_project(path, "alpha", "Alpha")
@@ -110,14 +120,26 @@ class LayerTest(unittest.TestCase):
     def test_every_role_and_tool(self):
         may = {
             None: {"pm_ping"},
-            CEO: {"pm_ping", "list_projects", "get_project", "list_roles", "ask_owner"},
-            MANAGER: {"pm_ping", "list_projects", "get_project", "ask_owner"},
+            CEO: {"pm_ping", "list_projects", "get_project", "list_roles", "ask_owner", "propose_project", "update_brief"},
+            MANAGER: {"pm_ping", "list_projects", "get_project", "ask_owner", "submit_plan", "report_status",
+                      "submit_result"},
         }
+        examples = {
+            "get_project": {"project": "alpha"}, "ask_owner": QUESTION, "submit_plan": {"plan": "1."},
+            "propose_project": {"name": "New", "goal": "G", "brief": "B"}, "report_status": {"summary": "Fine."},
+            "update_brief": {"project": "alpha", "brief": "B"}, "submit_result": {"summary": "Done."},
+        }
+        registry.projects.create_folder(Path(self.home), "alpha", "Old")
+        self.be(MANAGER, "alpha")
+        self.call("submit_plan", {"plan": "0."})
+        store.answer_request(self.path, 1, "approved")  # a result needs an approved plan
         for role, allowed in may.items():
-            if role:
+            if role is None:
+                store.remove_agent(self.path, self.agent)
+            else:
                 self.be(role, "alpha" if role == MANAGER else None)
             for entry in registry.TOOLS:
-                arguments = {"get_project": {"project": "alpha"}, "ask_owner": QUESTION}.get(entry.name, {})
+                arguments = examples.get(entry.name, {})
                 with self.subTest(role=role, tool=entry.name):
                     refused = "error" in self.call(entry.name, arguments)
                     self.assertEqual(refused, entry.name not in allowed)
@@ -341,6 +363,124 @@ class RequestTest(unittest.TestCase):
         self.assertIn("ask_owner", section.content(PromptSession(), services))
         store.remove_agent(self.path, self.agent)
         self.assertEqual(section.content(PromptSession(), services), "")
+
+    # --- plans, results and proposals ---
+
+    def tool(self, name, /, session="s1", **arguments):
+        with self.host(session) as host:
+            result = host.call_tool(name, arguments)
+        return {"error": result.message} if isinstance(result, ToolError) else result
+
+    def project(self):
+        return store.list_projects(self.path, only="alpha")[0]
+
+    def test_a_project_goes_from_plan_to_work_to_finished(self):
+        self.assertIn("submit_plan first", self.tool("submit_result", summary="Done")["error"])
+        self.tool("submit_plan", plan="1. Write")
+        self.assertEqual(self.project()["status"], "planning")
+        self.assertIn("Start the work", store.answer_message(store.answer_request(self.path, 1, "approved")))
+        self.assertEqual(self.project()["status"], "working")
+        self.tool("submit_result", summary="All there")
+        self.assertEqual((self.project()["status"], self.project()["needs_you"]), ("working", 1))
+        store.answer_request(self.path, 2, "approved")
+        self.assertEqual(self.project()["status"], "finished")
+        self.assertIn("already finished", self.tool("submit_result", summary="More")["error"])
+
+    def test_a_denied_plan_brings_the_comment_back_and_changes_nothing(self):
+        self.tool("submit_plan", plan="1. Write")
+        message = store.answer_message(store.answer_request(self.path, 1, "denied", "Shorter, please"))
+        self.assertIn("Shorter, please", message)
+        self.assertIn("do not start", message)
+        self.assertEqual(self.project()["status"], "planning")
+        self.turn(message)
+        self.assertEqual(self.row()["status"], "done")
+
+    def test_a_new_plan_replaces_the_waiting_one(self):
+        self.tool("submit_plan", plan="1. Write")
+        self.tool("submit_plan", plan="1. Write less", session="s2")
+        self.assertEqual([(r["id"], r["status"]) for r in store.list_requests(self.path)], [(2, "needs_you"), (1, "done")])
+
+    def test_a_yes_in_the_chat_does_not_approve_a_plan(self):
+        self.tool("submit_plan", plan="1. Write")
+        added = self.turn("Yes, go")
+        self.assertIn("press Approve in the CEO Inbox", added["context"])
+        self.assertEqual((self.row()["status"], self.project()["status"]), ("needs_you", "planning"))
+
+    def test_an_archived_project_can_only_be_read(self):
+        store.archive_project(self.path, "alpha", True)
+        for name, arguments in (("submit_plan", {"plan": "1."}), ("report_status", {"summary": "Fine"}), ("ask_owner", QUESTION)):
+            with self.subTest(name):
+                self.assertIn("archived", self.tool(name, **arguments)["error"])
+        self.assertTrue(self.tool("get_project")["project"]["archived"])
+        store.archive_project(self.path, "alpha", False)
+        self.assertEqual(self.tool("report_status", summary="Fine"), {"ok": True})
+
+    def test_a_proposal_creates_nothing_and_needs_the_setup(self):
+        store.set_agent(self.path, self.agent, CEO)
+        wanted = {"name": "Beta", "goal": "Grow", "brief": "# Goal"}
+        self.assertIn("already a project", self.tool("propose_project", **{**wanted, "name": "ALPHA"})["error"])
+        self.tool("propose_project", **wanted)
+        self.assertEqual(len(store.list_projects(self.path)), 1)
+        self.assertIsNone(store.answer_request(self.path, 1, "approved"))
+        setup = store.begin_setup(self.path, 1, "beta", "pm-beta", "soul")
+        self.assertIsNone(store.answer_request(self.path, 1, "denied"))
+        self.assertIn("being set up", self.tool("propose_project", **{**wanted, "brief": "Other"})["error"])
+        with self.assertRaises(sqlite3.IntegrityError):
+            store.begin_setup(self.path, 1, "beta-2", "pm-beta-2", "soul")
+        self.assertEqual(store.finish_setup(self.path, setup["id"])["decision"], "approved")
+        self.assertEqual(store.find_agent(self.path, "pm-beta")["project"], "beta")
+        with self.assertRaises(LookupError):
+            store.finish_setup(self.path, setup["id"])
+
+    def test_a_setup_is_saved_completely_or_not_at_all(self):
+        store.set_agent(self.path, self.agent, CEO)
+        self.tool("propose_project", name="Beta", goal="Grow", brief="B")
+        setup = store.begin_setup(self.path, 1, "beta", self.agent, "soul")  # this agent already has a role
+        with self.assertRaises(sqlite3.IntegrityError):
+            store.finish_setup(self.path, setup["id"])
+        self.assertEqual([p["project"] for p in store.list_projects(self.path)], ["alpha"])
+        self.assertEqual((self.row()["status"], len(store.list_setups(self.path))), ("needs_you", 1))
+
+
+class ProjectFolderTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name).resolve()
+        self.files = registry.projects
+
+    def test_the_plugin_makes_the_short_name(self):
+        for name, short in {"Test Project": "test-project", "Größe & Maß!": "grosse-mass", "../../etc": "etc",
+                            "日本": "project", "x" * 60: "x" * 40}.items():
+            with self.subTest(name):
+                self.assertEqual(self.files.short_name(name), short)
+        self.assertEqual(self.files.free_name("a", {"a", "a-2"}.__contains__), "a-3")
+
+    def test_a_folder_is_never_taken_over_and_only_a_new_one_is_removed(self):
+        self.files.create_folder(self.home, "alpha", "Brief")
+        with self.assertRaises(FileExistsError):
+            self.files.create_folder(self.home, "alpha", "Other")
+        work = self.files.folder(self.home, "alpha") / "work.md"
+        work.write_text("Work")
+        with self.assertRaises(OSError):
+            self.files.remove_new_folder(self.home, "alpha")
+        self.assertTrue(work.exists())
+        work.unlink()
+        self.files.remove_new_folder(self.home, "alpha")
+        self.assertFalse(self.files.folder(self.home, "alpha").exists())
+
+    def test_files_never_lead_outside_the_folder(self):
+        (self.home / "secret.txt").write_text("secret")
+        self.files.create_folder(self.home, "alpha", "Brief")
+        base = self.files.folder(self.home, "alpha")
+        (base / "link.txt").symlink_to(self.home / "secret.txt")
+        (base / "links").symlink_to(self.home)
+        (base / "photo.bin").write_bytes(b"\0\1")
+        self.assertEqual([f["path"] for f in self.files.list_files(self.home, "alpha")["files"]], ["brief.md", "photo.bin"])
+        self.assertIsNone(self.files.read_file(self.home, "alpha", "photo.bin")["text"])
+        for name in ("link.txt", "links/secret.txt", "../../../../secret.txt", str(self.home / "secret.txt"), "."):
+            with self.subTest(name), self.assertRaises(FileNotFoundError):
+                self.files.read_file(self.home, "alpha", name)
 
 
 if __name__ == "__main__":

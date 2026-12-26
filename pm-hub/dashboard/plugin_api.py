@@ -1,6 +1,7 @@
 """Pm-ai-hub, REST half: served under ``/api/plugins/pm-hub``."""
 
 import importlib.util
+import sqlite3
 import time
 from pathlib import Path
 from typing import Literal
@@ -10,28 +11,63 @@ from hermes_sdk.services import DashboardServices
 from pydantic import BaseModel
 
 
-def _load_store():
+def _load(name: str):
     # Hermes loads this file on its own, not as part of the package, so relative imports do not work.
-    # The name prefix lets Hermes drop the module together with this one when the plugin is updated.
-    spec = importlib.util.spec_from_file_location(f"{__name__}_store", Path(__file__).with_name("store.py"))
+    # The name prefix lets Hermes drop the modules together with this one when the plugin is updated.
+    spec = importlib.util.spec_from_file_location(f"{__name__}_{name}", Path(__file__).with_name(f"{name}.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-store = _load_store()
+store = _load("store")
+projects = _load("projects")
 
 # An answer waits while the agent is still busy, and gets lost if the page closes before sending it.
 # After this long the page offers to send it again. A second copy never runs twice.
 _LATE_MS = 30_000
+# Creating an agent takes about a minute, and the page gives up on each of its two slow steps after three.
+# A setup older than this was interrupted.
+_SETUP_LATE_MS = 400_000
+
+_ROLES = Path(__file__).parent.parent / "roles"
 
 
 class Answer(BaseModel):
     decision: Literal["approved", "denied"]
+    comment: str = ""
 
 
 class Priority(BaseModel):
     priority: Literal["urgent", "high", "normal"]
+
+
+class Setup(BaseModel):
+    request: int | None = None  # the approved proposal, or None to create the CEO
+
+
+class Chat(BaseModel):
+    session_id: str
+    started: bool
+
+
+def _soul(role: str, **facts: str) -> str:
+    text = (_ROLES / f"{role}.md").read_text(encoding="utf-8")
+    for name, value in facts.items():
+        text = text.replace(f"{{{name}}}", value)
+    return text
+
+
+def _first_message(home: Path, agent: dict, project: dict | None = None) -> dict | None:
+    """What the page still has to send so that a new agent begins, or None when it already began."""
+    if agent["started_at"] is not None:
+        return None
+    if project is None:
+        about = {"title": "CEO", "message": "Please introduce yourself."}
+    else:
+        about = {"title": project["name"], "cwd": str(projects.folder(home, project["project"])),
+                 "message": "The owner approved your project. Read the brief and send your plan with submit_plan."}
+    return {**about, "agent": agent["agent"], "submission_id": f"pm-hub-start-{agent['agent']}"}
 
 
 def _for_page(row: dict) -> dict:
@@ -56,30 +92,184 @@ class Backend:
         def database() -> Path:
             return store.database(dashboard.services.profile_home)
 
+        def home() -> Path:
+            return projects.root(dashboard.services.profile_home)
+
+        def announce(event: str) -> None:
+            try:
+                dashboard.services.events.emit(event, {})
+            except RuntimeError:
+                pass  # Other open pages find the change on their next poll.
+
+        def setup_state(row: dict) -> dict:
+            return {"id": row["id"], "late": time.time() * 1000 - row["started_at"] > _SETUP_LATE_MS}
+
+        def find_setup(setup: int) -> dict:
+            found = next((row for row in store.list_setups(database()) if row["id"] == setup), None)
+            if found is None:
+                raise HTTPException(409, "This setup was already finished or undone.")
+            return found
+
+        def find_project(slug: str) -> dict:
+            found = store.list_projects(database(), only=slug)
+            if not found:
+                raise HTTPException(404, "There is no such project.")
+            return found[0]
+
         def changed(row: dict | None, refusal: str) -> dict:
             if row is None:
                 raise HTTPException(409, refusal)
-            try:
-                dashboard.services.events.emit("requests.changed", {"id": row["id"]})
-            except RuntimeError:
-                pass  # Other open pages find the change on their next poll.
+            announce("requests.changed")
             return {"request": _for_page(row)}
 
         @router.get("/requests")
         def requests() -> dict:
             path = database()
-            return {"requests": [_for_page(row) for row in store.list_requests(path)],
+            setups = {row["request"]: setup_state(row) for row in store.list_setups(path)}
+            return {"requests": [{**_for_page(row), "setup": setups.get(row["id"])} for row in store.list_requests(path)],
                     "projects": store.list_projects(path)}
 
         @router.post("/requests/{request}/answer")
         def answer(request: int, body: Answer) -> dict:
-            return changed(store.answer_request(database(), request, body.decision),
-                           "This request already has an answer.")
+            comment = body.comment.strip() if body.decision == "denied" else ""
+            return changed(store.answer_request(database(), request, body.decision, comment or None),
+                           "This request already has an answer, or its project is being set up.")
 
         @router.post("/requests/{request}/priority")
         def priority(request: int, body: Priority) -> dict:
             return changed(store.set_request_priority(database(), request, body.priority),
                            "This request is already done.")
+
+        @router.get("/projects")
+        def project_list() -> dict:
+            path = database()
+            agents = {row["agent"]: row for row in store.list_agents(path)}
+            ceo = next((row for row in agents.values() if row["role"] == "ceo"), None)
+            setup = next((row for row in store.list_setups(path) if row["request"] is None), None)
+            return {
+                "ceo": ceo and {**ceo, "start": _first_message(home(), ceo)},
+                "setup": setup and setup_state(setup),
+                "projects": [{**row, "start": row["project_manager"] and
+                              _first_message(home(), agents[row["project_manager"]], row)}
+                             for row in store.list_projects(path)],
+            }
+
+        @router.get("/projects/{slug}")
+        def project(slug: str) -> dict:
+            find_project(slug)
+            return {"folder": str(projects.folder(home(), slug)), "brief": projects.read_brief(home(), slug),
+                    **projects.list_files(home(), slug)}
+
+        @router.get("/projects/{slug}/file")
+        def file(slug: str, path: str) -> dict:
+            find_project(slug)
+            try:
+                return projects.read_file(home(), slug, path)
+            except ValueError as error:
+                raise HTTPException(413, str(error)) from error
+            except OSError as error:
+                raise HTTPException(404, "There is no such file in this project.") from error
+
+        @router.post("/projects/{slug}/{change}")
+        def archive(slug: str, change: Literal["archive", "reopen"]) -> dict:
+            find_project(slug)
+            store.archive_project(database(), slug, change == "archive")
+            announce("projects.changed")
+            return {"ok": True}
+
+        @router.post("/agents/{agent}/chat")
+        def chat(agent: str, body: Chat) -> dict:
+            if store.set_agent_chat(database(), agent, body.session_id, body.started) is None:
+                raise HTTPException(409, "This agent has already started.")
+            announce("projects.changed")
+            return {"ok": True}
+
+        # --- creating an agent. The page runs these steps, because only a page can ask Hermes for a new
+        # agent: begin, create the agent, files, switch the plugin on for it, finish. After a failure: undo.
+
+        @router.post("/setups")
+        def begin(body: Setup) -> dict:
+            path = database()
+            agents = {row["agent"] for row in store.list_agents(path)}
+
+            def agent_taken(name: str) -> bool:
+                # A role can outlive its agent, and a new agent must not inherit it.
+                return name in agents or projects.agent_home(home(), name).exists()
+
+            slug = None
+            if body.request is None:
+                if any(row["role"] == "ceo" for row in store.list_agents(path)):
+                    raise HTTPException(409, "There is already a CEO.")
+                agent = projects.free_name("ceo", agent_taken)
+                title, soul, description = "CEO", _soul("ceo"), "CEO: turns your goals into projects and keeps them on track."
+            else:
+                proposal = store.find_proposal(path, body.request)
+                if proposal is None:
+                    raise HTTPException(409, "This proposal already has an answer.")
+                known = {row["project"] for row in store.list_projects(path)}
+                slug = projects.free_name(projects.short_name(proposal["name"]), lambda name:
+                                          name in known or projects.folder(home(), name).exists())
+                agent = projects.free_name(f"pm-{slug}", agent_taken)
+                title = f"PM {proposal['name']}"
+                soul = _soul("project-manager", project=proposal["name"], folder=str(projects.folder(home(), slug)))
+                description = f"Project Manager of {proposal['name']}"
+            try:
+                setup = store.begin_setup(path, body.request, slug, agent, soul)
+            except sqlite3.IntegrityError as error:
+                raise HTTPException(409, "This is already being set up.") from error
+            announce("requests.changed")
+            return {"id": setup["id"], "agent": agent, "title": title, "soul": soul,
+                    "description": description}
+
+        @router.post("/setups/{setup}/files")
+        def files(setup: int) -> dict:
+            row = find_setup(setup)
+            if not projects.has_soul(home(), row["agent"], row["soul"]):
+                raise HTTPException(409, f"Hermes did not create the agent '{row['agent']}' as asked.")
+            try:
+                projects.link_plugin(home(), row["agent"])
+                if row["request"] is not None:
+                    proposal = store.find_proposal(database(), row["request"])
+                    if proposal is None:
+                        raise HTTPException(409, "This proposal already has an answer.")
+                    projects.create_folder(home(), row["slug"], proposal["brief"])
+            except OSError as error:
+                raise HTTPException(500, str(error)) from error
+            return {"ok": True}
+
+        @router.post("/setups/{setup}/finish")
+        def finish(setup: int) -> dict:
+            row = find_setup(setup)
+            if row["slug"] and projects.read_brief(home(), row["slug"]) is None:
+                raise HTTPException(409, "The project folder is missing.")
+            try:
+                approved = store.finish_setup(database(), setup)
+            except (LookupError, sqlite3.IntegrityError) as error:
+                raise HTTPException(409, str(error)) from error
+            announce("requests.changed")
+            announce("projects.changed")
+            return {"request": approved and _for_page(approved),
+                    "start": _first_message(home(), store.find_agent(database(), row["agent"]),
+                                            find_project(row["slug"]) if row["slug"] else None)}
+
+        @router.post("/setups/{setup}/undo")
+        def undo(setup: int) -> dict:
+            """Remove what the setup made. While ``delete_agent`` names the agent, the page deletes it through
+            Hermes and calls this again."""
+            row = find_setup(setup)
+            try:
+                if row["slug"]:
+                    projects.remove_new_folder(home(), row["slug"])
+            except OSError as error:
+                raise HTTPException(409, str(error)) from error
+            if projects.agent_home(home(), row["agent"]).exists():
+                if not projects.has_soul(home(), row["agent"], row["soul"]):
+                    raise HTTPException(409, f"The agent '{row['agent']}' does not look like the one this setup made. "
+                                             "Check it, and delete it in Hermes if you do not need it.")
+                return {"delete_agent": row["agent"]}
+            store.end_setup(database(), setup)
+            announce("requests.changed")
+            return {"delete_agent": None}
 
         return router
 

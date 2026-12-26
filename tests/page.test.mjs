@@ -7,6 +7,8 @@ const source = await readFile(new URL('../pm-hub/desktop/plugin.js', import.meta
 
 const sdk = `
 export const Badge = 'Badge', Button = 'Button', ConfirmDialog = 'ConfirmDialog', RowButton = 'RowButton'
+export const Dialog = 'Dialog', DialogContent = 'DialogContent', DialogHeader = 'DialogHeader', DialogTitle = 'DialogTitle'
+export const Textarea = 'Textarea'
 export const DropdownMenu = 'DropdownMenu', DropdownMenuContent = 'DropdownMenuContent'
 export const DropdownMenuItem = 'DropdownMenuItem', DropdownMenuTrigger = 'DropdownMenuTrigger'
 export const SegmentedControl = 'SegmentedControl', Select = 'Select', SelectContent = 'SelectContent'
@@ -59,7 +61,7 @@ const row = (id, changes = {}) => ({
   ...changes
 })
 
-function load({ requests = [], rest } = {}) {
+function load({ requests = [], rest, call } = {}) {
   const listeners = {}
   const shown = new Map()
   const called = []
@@ -67,7 +69,7 @@ function load({ requests = [], rest } = {}) {
   globalThis.invalidated = []
   globalThis.states = []
   globalThis.running = undefined
-  globalThis.hostCall = (name, args) => (called.push([name, ...args]), Promise.resolve())
+  globalThis.hostCall = (name, args) => (called.push([name, ...args]), Promise.resolve(call?.(name, ...args)))
   const register = item => {
     shown.set(item.id, item)
     return () => shown.delete(item.id)
@@ -87,6 +89,10 @@ function load({ requests = [], rest } = {}) {
     called,
     listeners,
     shown,
+    projects: answer => {
+      globalThis.answer = { data: { requests, projects: [], ceo: null, setup: null, ...answer } }
+      return draw('projects')
+    },
     text: () => JSON.stringify(draw('page')),
     inbox: () => {
       globalThis.answer = { data }
@@ -208,7 +214,8 @@ test('an approval is confirmed with its details, saved, then sent into the sessi
   assert.deepEqual(order, [])
   const [dialog] = all(inbox(), node => node.type === 'ConfirmDialog')
   assert.match(JSON.stringify(dialog), /Subject 1.*Body 1/)
-  await dialog.props.onConfirm()
+  dialog.props.onConfirm()
+  await settled()
   assert.deepEqual(order, [['/requests/1/answer', { decision: 'approved' }]])
   assert.deepEqual(called, [
     ['request', 'prompt.submit', { session_id: 's1', profile: 'agent-a', text: 'APPROVED', submission_id: 'id-1' }]
@@ -235,6 +242,139 @@ test('the owner can change the priority of an open request', async () => {
   all(inbox(), node => node.type === 'DropdownMenuItem')[0].props.onSelect()
   await settled()
   assert.deepEqual(called, [['/requests/1/priority', { method: 'POST', body: { priority: 'urgent' } }]])
+})
+
+// --- projects ---
+
+const proposal = changes => row(7, { purpose: 'project', project: null, project_name: null, ...changes })
+const start = { agent: 'pm-x', title: 'Project chat', cwd: '/x', message: 'Go', submission_id: 'go' }
+
+/** The backend and Hermes, as far as creating an agent goes. `fail` is the step that breaks. */
+function setupWorld({ fail, setup } = {}) {
+  const steps = []
+  let exists = false
+  const step = (name, answer) => {
+    steps.push(name)
+    if (name === fail) throw new Error(`500: {"detail":"It \\"broke\\""}`)
+    return answer
+  }
+  const rest = async (path, options) => {
+    if (!options) return { requests: [], projects: [] }
+    if (path === '/setups') return step('begin', { id: 4, agent: 'pm-x', soul: 'S', description: 'D' })
+    if (path.endsWith('/files')) return step('files', {})
+    if (path.endsWith('/finish')) {
+      const delivery = { message: 'APPROVED', submission_id: 'a7' }
+      return step('finish', { request: proposal({ delivery }), start })
+    }
+    if (path.endsWith('/undo')) return step('undo', { delete_agent: exists ? 'pm-x' : null })
+    if (path.endsWith('/chat')) return step(`chat ${options.body.started}`, {})
+    return step(path, { request: proposal({ delivery: { message: 'NO', submission_id: 'n7' } }) })
+  }
+  const call = (name, method, params) => {
+    if (name === 'deleteProfile') exists = false
+    if (method.kind === 'error') {
+      globalThis.shown = `${method.title}: ${method.message}`
+      return steps.push('failed')
+    }
+    if (name === 'notifyError' || name === 'notify') return steps.push(name)
+    const answer = step(name === 'request' ? method : name, method === 'session.create' ? { stored_session_id: 's9' } : {})
+    if (method === 'profiles.create') exists = true
+    return answer
+  }
+  return { steps, ...load({ requests: [proposal({ setup })], rest, call }) }
+}
+
+async function press(world, label) {
+  button(world.inbox(), label)[0].props.onClick()
+  all(world.inbox(), node => node.type === 'ConfirmDialog')[0].props.onConfirm()
+  assert.equal(all(world.inbox(), node => node.type === 'ConfirmDialog').length, 0)
+  await settled()
+}
+
+test('approving a proposal creates the agent, saves last, then sends the answer and starts the agent', async () => {
+  const world = setupWorld()
+  await press(world, 'Approve')
+  assert.deepEqual(world.steps.filter(step => step !== 'notify'), [
+    'begin', 'profiles.create', 'files', 'profiles.configure', 'plugins.manage', 'finish',
+    'prompt.submit', 'session.create', 'chat false', 'prompt.submit', 'chat true'
+  ])
+})
+
+for (const fail of ['profiles.create', 'files', 'plugins.manage', 'finish']) {
+  test(`a setup that fails at "${fail}" is undone and reported`, async () => {
+    const world = setupWorld({ fail })
+    await press(world, 'Approve')
+    const undone = fail === 'profiles.create' ? ['undo'] : ['undo', 'deleteProfile', 'undo']
+    assert.deepEqual(world.steps.slice(-undone.length - 1), [...undone, 'failed'])
+    assert.ok(!world.steps.includes('prompt.submit'))
+    assert.match(globalThis.shown, /^Could not .+: It "broke" Nothing was left behind\.$/)
+  })
+}
+
+test('an interrupted setup is cleaned up before the next try', async () => {
+  const world = setupWorld({ setup: { id: 3, late: true } })
+  await press(world, 'Approve')
+  assert.deepEqual(world.steps.filter(step => step !== 'notify').slice(0, 2), ['undo', 'begin'])
+})
+
+test('a running setup offers no buttons', () => {
+  const { inbox } = setupWorld({ setup: { id: 3, late: false } })
+  assert.equal(button(inbox(), 'Approve').length, 0)
+  assert.match(JSON.stringify(inbox()), /Setting up/)
+})
+
+test('a denial takes the comment along', async () => {
+  const order = []
+  const rest = async (path, options) =>
+    (options && order.push(options.body), { request: row(1, { delivery: { message: 'NO', submission_id: 'n' } }), requests: [] })
+  const { inbox } = load({ requests: [row(1)], rest })
+  button(inbox(), 'Deny')[0].props.onClick()
+  const field = all(inbox(), node => node.type === 'Textarea')[0]
+  let kept = 0
+  for (const key of [' ', 'Enter', 'Escape']) field.props.onKeyDown({ key, stopPropagation: () => (kept += 1) })
+  assert.equal(kept, 2) // a space must not confirm the dialog, Escape still closes it
+  field.props.onChange({ target: { value: ' Smaller. ' } })
+  all(inbox(), node => node.type === 'ConfirmDialog')[0].props.onConfirm()
+  await settled()
+  assert.deepEqual(order, [{ decision: 'denied', comment: 'Smaller.' }])
+})
+
+const project = changes => ({
+  project: 'alpha', name: 'Alpha', status: 'working', report: 'Half done', reported_at: 0, archived_at: null,
+  project_manager: 'pm-alpha', chat_session: 's5', start: null, needs_you: 2, ...changes
+})
+
+test('a project line shows name, manager, report, open requests and status', () => {
+  const { projects } = load()
+  const page = projects({ projects: [project(), project({ project: 'old', name: 'Old', archived_at: 1 })] })
+  const lines = all(page, node => node.type === 'li').map(line => JSON.stringify(line))
+  assert.equal(lines.length, 1)
+  assert.match(lines[0], /Alpha.*pm-alpha.*Half done.*2 need you.*Working/)
+})
+
+test('without a CEO the page offers to create one, and otherwise to talk to it', async () => {
+  const { called, projects } = load()
+  assert.equal(button(projects({}), 'Create the CEO').length, 1)
+  button(projects({ ceo: { agent: 'ceo', chat_session: 's1', start: null } }), 'Talk to the CEO')[0].props.onClick()
+  await settled()
+  assert.deepEqual(called, [['openSession', 's1', { profile: 'ceo' }]])
+})
+
+test('a project page shows its own requests, brief and files', async () => {
+  const requests = [row(1), row(2, { project: 'beta' })]
+  const { projects } = load({ requests })
+  const answer = { projects: [project()], brief: 'THE BRIEF', files: [{ path: 'a/b.md', size: 2048, changed_at: 0 }], folder: '/f' }
+  all(projects(answer), node => node.type === 'RowButton')[0].props.onClick()
+  const drawn = JSON.stringify(projects(answer))
+  assert.match(drawn, /Subject 1.*THE BRIEF.*a\/b\.md.*2 KB/)
+  assert.doesNotMatch(drawn, /Subject 2/)
+})
+
+test('an agent that never started can be started', async () => {
+  const { called, projects } = load({ call: (name, method) => (method === 'session.create' ? { stored_session_id: 's9' } : {}) })
+  await button(projects({ ceo: { agent: 'pm-x', chat_session: null, start } }), 'Start the agent')[0].props.onClick()
+  assert.deepEqual(called.filter(([name]) => name !== '/agents/pm-x/chat').map(([name, method]) => (name === 'request' ? method : name)),
+    ['session.create', 'prompt.submit', 'openSession'])
 })
 
 test('colours come from the theme', () => {

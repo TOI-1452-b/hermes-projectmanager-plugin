@@ -75,7 +75,43 @@ CREATE TABLE IF NOT EXISTS owner_requests (
     CHECK ((status = 'needs_you') = (decision IS NULL))
 );
 CREATE INDEX IF NOT EXISTS open_requests ON owner_requests (agent) WHERE status != 'done';
+
+-- What the CEO proposed, kept with its request.
+CREATE TABLE IF NOT EXISTS proposals (
+    request INTEGER PRIMARY KEY REFERENCES owner_requests (id),
+    name TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    brief TEXT NOT NULL
+);
+
+-- An agent that is being created, for a project or as the CEO (no request). The row is there from before
+-- the first step until everything is saved or undone, so an interrupted setup can be cleaned up.
+CREATE TABLE IF NOT EXISTS setups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request INTEGER UNIQUE REFERENCES owner_requests (id),
+    slug TEXT UNIQUE,
+    agent TEXT NOT NULL UNIQUE,
+    soul TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    CHECK ((request IS NULL) = (slug IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_ceo_setup ON setups (request IS NULL) WHERE request IS NULL;
 """
+
+# Columns that came after the first version of a table.
+_ADDED = {
+    "projects": {
+        "goal": "TEXT NOT NULL DEFAULT ''",
+        "status": "TEXT NOT NULL DEFAULT 'planning' CHECK (status IN ('planning', 'working', 'finished'))",
+        "report": "TEXT",
+        "reported_at": "INTEGER",
+        "archived_at": "INTEGER",
+    },
+    # The agent's main chat, and when its first message was sent.
+    "agents": {"chat_session": "TEXT", "started_at": "INTEGER"},
+    # project, plan or result: what an approval of this request changes. NULL for ask_owner.
+    "owner_requests": {"purpose": "TEXT CHECK (purpose IN ('project', 'plan', 'result'))"},
+}
 
 # A log row keeps the start of a long result, so the log does not become a second copy of the data.
 _RESULT_LIMIT = 2000
@@ -96,6 +132,7 @@ def _open(path: Path) -> Iterator[sqlite3.Connection]:
     try:
         connection.row_factory = sqlite3.Row
         connection.executescript(_SCHEMA)
+        _add_columns(connection)
         connection.execute("PRAGMA foreign_keys = ON")
         with connection:
             yield connection
@@ -103,9 +140,25 @@ def _open(path: Path) -> Iterator[sqlite3.Connection]:
         connection.close()
 
 
+def _add_columns(connection: sqlite3.Connection) -> None:
+    for table, columns in _ADDED.items():
+        present = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for name, kind in columns.items():
+            if name not in present:
+                try:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+                except sqlite3.OperationalError as error:
+                    if "duplicate column" not in str(error):  # another process was faster
+                        raise
+
+
 def _now() -> int:
     """Milliseconds since 1970, UTC."""
     return time.time_ns() // 1_000_000
+
+
+# What a project's status becomes when the owner approves its plan or its result.
+_AFTER_APPROVAL = {"plan": "working", "result": "finished"}
 
 
 def add_ping(path: Path, agent: str, session_id: str) -> dict:
@@ -139,11 +192,25 @@ def list_projects(path: Path, only: str | None = None) -> list[dict]:
     """Every project by name, or the one with the short name ``only``."""
     with _open(path) as connection:
         rows = connection.execute(
-            "SELECT slug AS project, name, agent AS project_manager, created_at FROM projects"
-            " LEFT JOIN agents ON agents.project = projects.slug AND role = 'project-manager'"
-            " WHERE ? IS NULL OR slug = ? ORDER BY name", (only, only)
+            "SELECT slug AS project, p.name, goal, p.status, report, reported_at, archived_at, p.created_at,"
+            " a.agent AS project_manager, a.chat_session, a.started_at,"
+            " (SELECT count(*) FROM owner_requests r WHERE r.project = p.slug AND r.status = 'needs_you') AS needs_you"
+            " FROM projects p LEFT JOIN agents a ON a.project = p.slug AND a.role = 'project-manager'"
+            " WHERE ? IS NULL OR slug = ? ORDER BY p.name", (only, only)
         )
         return [dict(row) for row in rows]
+
+
+def report_project(path: Path, slug: str, report: str) -> None:
+    with _open(path) as connection:
+        connection.execute("UPDATE projects SET report = ?, reported_at = ? WHERE slug = ?", (report, _now(), slug))
+
+
+def archive_project(path: Path, slug: str, archived: bool) -> bool:
+    """Archive or reopen. False when there is no such project."""
+    with _open(path) as connection:
+        return bool(connection.execute("UPDATE projects SET archived_at = ? WHERE slug = ?",
+                                       (_now() if archived else None, slug)).rowcount)
 
 
 def set_agent(path: Path, agent: str, role: str, project: str | None = None) -> None:
@@ -163,13 +230,72 @@ def remove_agent(path: Path, agent: str) -> None:
 
 def find_agent(path: Path, agent: str) -> dict | None:
     with _open(path) as connection:
-        row = connection.execute("SELECT agent, role, project FROM agents WHERE agent = ?", (agent,)).fetchone()
+        row = connection.execute("SELECT * FROM agents WHERE agent = ?", (agent,)).fetchone()
         return dict(row) if row else None
 
 
 def list_agents(path: Path) -> list[dict]:
     with _open(path) as connection:
-        return [dict(row) for row in connection.execute("SELECT agent, role, project FROM agents ORDER BY agent")]
+        return [dict(row) for row in connection.execute("SELECT * FROM agents ORDER BY agent")]
+
+
+def set_agent_chat(path: Path, agent: str, session_id: str, started: bool) -> dict | None:
+    """Remember the agent's main chat. None when its first message was already sent."""
+    with _open(path) as connection:
+        row = connection.execute(
+            "UPDATE agents SET chat_session = ?, started_at = ? WHERE agent = ? AND started_at IS NULL RETURNING *",
+            (session_id, _now() if started else None, agent)).fetchone()
+        return dict(row) if row else None
+
+
+def begin_setup(path: Path, request: int | None, slug: str | None, agent: str, soul: str) -> dict:
+    """Reserve the names before anything is created. ``sqlite3.IntegrityError`` when they are taken."""
+    with _open(path) as connection:
+        return dict(connection.execute(
+            "INSERT INTO setups (request, slug, agent, soul, started_at) VALUES (?, ?, ?, ?, ?) RETURNING *",
+            (request, slug, agent, soul, _now())).fetchone())
+
+
+def list_setups(path: Path) -> list[dict]:
+    with _open(path) as connection:
+        return [dict(row) for row in connection.execute("SELECT * FROM setups ORDER BY id")]
+
+
+def end_setup(path: Path, setup: int) -> None:
+    """Forget a setup that was undone."""
+    with _open(path) as connection:
+        connection.execute("DELETE FROM setups WHERE id = ?", (setup,))
+
+
+def finish_setup(path: Path, setup: int) -> dict | None:
+    """Save the project, the role and the owner's approval together, so there is never only a part of them.
+    Returns the approved request, or None for the CEO."""
+    now = _now()
+    with _open(path) as connection:
+        row = connection.execute("DELETE FROM setups WHERE id = ? RETURNING *", (setup,)).fetchone()
+        if row is None:
+            raise LookupError("This setup was already finished or undone.")
+        if row["request"] is None:
+            connection.execute("INSERT INTO agents (agent, role) VALUES (?, 'ceo')", (row["agent"],))
+            return None
+        connection.execute("INSERT INTO projects (slug, name, goal, created_at)"
+                           " SELECT ?, name, goal, ? FROM proposals WHERE request = ?", (row["slug"], now, row["request"]))
+        connection.execute("INSERT INTO agents (agent, role, project) VALUES (?, 'project-manager', ?)",
+                           (row["agent"], row["slug"]))
+        approved = connection.execute(
+            "UPDATE owner_requests SET status = 'with_pm', decision = 'approved', answered_at = ?"
+            " WHERE id = ? AND status = 'needs_you' RETURNING *", (now, row["request"])).fetchone()
+        if approved is None:
+            raise LookupError("This proposal already has an answer.")
+        return dict(approved)
+
+
+def find_proposal(path: Path, request: int) -> dict | None:
+    """A proposal that still waits for the owner."""
+    with _open(path) as connection:
+        row = connection.execute("SELECT p.* FROM proposals p JOIN owner_requests r ON r.id = p.request"
+                                 " WHERE r.id = ? AND r.status = 'needs_you'", (request,)).fetchone()
+        return dict(row) if row else None
 
 
 def start_call(path: Path, agent: str, role: str | None, project: str | None, session_id: str, tool: str,
@@ -195,21 +321,39 @@ def list_calls(path: Path, limit: int = 100) -> list[dict]:
 
 
 def add_request(path: Path, agent: str, role: str, project: str | None, session_id: str, kind: str, priority: str,
-                subject: str, body: str) -> tuple[dict, bool]:
-    """Store a request to the owner. Asking the same again while it is open gives the open one and False."""
+                subject: str, body: str, purpose: str | None = None,
+                proposal: dict | None = None) -> tuple[dict, bool]:
+    """Store a request to the owner. Asking the same again while it is open gives the open one and False.
+
+    With a ``purpose`` it is the new version of what still waits: an older plan, result or proposal with the
+    same subject is closed, so the owner never sees two."""
     same = (agent, session_id, kind, subject, body)
     with _open(path) as connection:
-        # One statement, so two calls at the same moment cannot both add it.
-        added = connection.execute(
-            "INSERT INTO owner_requests (agent, session_id, kind, subject, body, role, project, priority, created_at)"
-            " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM owner_requests WHERE agent = ?"
-            " AND session_id = ? AND kind = ? AND subject = ? AND body = ? AND status = 'needs_you')",
-            (*same, role, project, priority, _now(), *same)
-        ).rowcount
+        # Take the write lock first, so two calls at the same moment cannot both add it.
+        connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
             "SELECT * FROM owner_requests WHERE agent = ? AND session_id = ? AND kind = ? AND subject = ?"
             " AND body = ? AND status = 'needs_you'", same).fetchone()
-        return dict(row), bool(added)
+        if row:
+            return dict(row), False
+        if purpose:
+            if connection.execute(
+                    "SELECT 1 FROM setups JOIN owner_requests r ON r.id = request WHERE r.agent = ? AND r.subject = ?",
+                    (agent, subject)).fetchone():
+                raise LookupError("The owner has just approved this and it is being set up.")
+            connection.execute(
+                "UPDATE owner_requests SET status = 'done', decision = 'replied', reply = 'Replaced by a newer version.',"
+                " answered_at = ?, delivered_at = ?, closed_at = ?"
+                " WHERE agent = ? AND purpose = ? AND subject = ? AND status = 'needs_you'",
+                (*[_now()] * 3, agent, purpose, subject))
+        row = connection.execute(
+            "INSERT INTO owner_requests (agent, session_id, kind, subject, body, role, project, priority, purpose,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+            (*same, role, project, priority, purpose, _now())).fetchone()
+        if proposal:
+            connection.execute("INSERT INTO proposals (request, name, goal, brief) VALUES (?, ?, ?, ?)",
+                               (row["id"], proposal["name"], proposal["goal"], proposal["brief"]))
+        return dict(row), True
 
 
 def list_requests(path: Path, done_limit: int = 200) -> list[dict]:
@@ -217,10 +361,10 @@ def list_requests(path: Path, done_limit: int = 200) -> list[dict]:
     with _open(path) as connection:
         rows = connection.execute(
             "SELECT r.*, p.name AS project_name FROM owner_requests r LEFT JOIN projects p ON p.slug = r.project"
-            " WHERE status != 'done' OR id IN"
+            " WHERE r.status != 'done' OR r.id IN"
             " (SELECT id FROM owner_requests WHERE status = 'done' ORDER BY closed_at DESC, id DESC LIMIT ?)"
-            " ORDER BY CASE status WHEN 'needs_you' THEN 0 WHEN 'with_pm' THEN 1 ELSE 2 END,"
-            " CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, created_at, id", (done_limit,))
+            " ORDER BY CASE r.status WHEN 'needs_you' THEN 0 WHEN 'with_pm' THEN 1 ELSE 2 END,"
+            " CASE r.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, r.created_at, r.id", (done_limit,))
         return [dict(row) for row in rows]
 
 
@@ -243,10 +387,19 @@ def _change_request(path: Path, request: int, change: str, values: tuple, only_i
 
 def answer_request(path: Path, request: int, decision: str, reply: str | None = None,
                    delivered: bool = False) -> dict | None:
-    """Record the owner's answer. None when there is no such request or it already has an answer."""
+    """Record the owner's answer, and what it changes in the project. None when there is no such request, it
+    already has an answer, or it is a proposal: a yes to that is recorded by ``finish_setup``."""
     now = _now()
-    return _change_request(path, request, "status = 'with_pm', decision = ?, reply = ?, answered_at = ?, delivered_at = ?",
-                           (decision, reply, now, now if delivered else None), "status = 'needs_you'")
+    with _open(path) as connection:
+        row = connection.execute(
+            "UPDATE owner_requests SET status = 'with_pm', decision = ?, reply = ?, answered_at = ?, delivered_at = ?"
+            " WHERE id = ? AND status = 'needs_you' AND NOT (purpose IS 'project' AND ? = 'approved')"
+            " AND id NOT IN (SELECT request FROM setups WHERE request IS NOT NULL) RETURNING *",
+            (decision, reply, now, now if delivered else None, request, decision)).fetchone()
+        if row and decision == "approved" and row["purpose"] in _AFTER_APPROVAL:
+            connection.execute("UPDATE projects SET status = ? WHERE slug = ?",
+                               (_AFTER_APPROVAL[row["purpose"]], row["project"]))
+        return dict(row) if row else None
 
 
 def deliver_request(path: Path, request: int) -> dict | None:
@@ -264,13 +417,30 @@ def set_request_priority(path: Path, request: int, priority: str) -> dict | None
     return _change_request(path, request, "priority = ?", (priority,), "status != 'done'")
 
 
+_APPROVED = {
+    None: "Continue with exactly what you asked for.",
+    "project": "The project now exists, with its folder, its brief and its Project Manager, who sends the owner a plan "
+               "next. Do not propose it again and do not create anything for it. Tell the owner in one sentence.",
+    "plan": "Start the work now, exactly as planned. Use report_status after each step, and submit_result at the end.",
+    "result": "The project is finished. Thank the owner in one sentence and stop.",
+}
+_TRY_AGAIN = {
+    None: "do not do it, and do not look for a way around it. If it is still needed, send a new request with "
+          "ask_owner and say what changed.",
+    "project": "the project does not exist. Change the proposal to fit the owner's comment and call propose_project "
+               "again. Without a comment, ask the owner what should change.",
+    "plan": "do not start the work. Change the plan to fit the owner's comment and call submit_plan again.",
+    "result": "the project is not finished. Fix what the owner's comment says and call submit_result again.",
+}
+
+
 def answer_message(row: dict) -> str:
     """The answer from the inbox, as the message the agent gets in its session."""
     about = f'Answer from the owner to your request #{row["id"]} "{row["subject"]}": '
     if row["decision"] == "approved":
-        return about + "APPROVED. Continue with exactly what you asked for."
-    return about + ("DENIED. This is final for this request: do not do it, and do not look for a way around it. "
-                    "If it is still needed, send a new request with ask_owner and say what changed.")
+        return f"{about}APPROVED. {_APPROVED[row['purpose']]}"
+    comment = f"\n\nThe owner's comment: {row['reply']}" if row["reply"] else ""
+    return f"{about}DENIED. This is final for this request: {_TRY_AGAIN[row['purpose']]}{comment}"
 
 
 def answer_submission(row: dict) -> str:

@@ -1,0 +1,34 @@
+---
+name: ceo
+description: "Playbook of the Pm-ai-hub CEO: turn a goal from the owner into a project, and keep an eye on all projects."
+---
+
+# CEO playbook
+
+## Start a project from a goal
+
+1. Call `list_projects`. If a project already covers the goal, tell the owner and stop.
+2. If you cannot write a useful brief, ask the owner at most three short questions, all in one message. If the goal is clear enough, do not ask.
+3. Write the brief with these headings:
+   - **Goal**: what is different when the project is done
+   - **Result**: what the owner gets in the end, for example one document of two pages
+   - **Done when**: points the owner can check
+   - **Limits**: budget, deadline, what is not part of it
+   - **Open points**: assumptions you made
+4. Call `propose_project` with a short name, the goal in one sentence, and the brief.
+5. Tell the owner in one or two sentences that the proposal is in the CEO Inbox, and end your turn.
+
+## After the owner's answer
+
+- **Approved**: the project, its folder and its Project Manager exist now. The Project Manager sends its plan to the owner by itself. Do not propose the project again.
+- **Denied with a comment**: change the proposal to fit the comment and call `propose_project` again.
+- **Denied without a comment**: ask the owner what should change. Do not send the same proposal again.
+- **The owner wants a change while the proposal is waiting**: call `propose_project` again with the same name. It replaces the waiting one.
+
+## Show the status
+
+Call `list_projects`. Give one line per project: name, status, latest report, and how many requests need the owner. Start with the projects that need the owner.
+
+## Change a brief
+
+Use `update_brief` only when the owner asked for the change. Send the whole new text. The Project Manager gets no message about it, so tell the owner to mention it in the project's chat.

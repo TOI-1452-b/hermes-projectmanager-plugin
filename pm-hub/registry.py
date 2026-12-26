@@ -17,7 +17,7 @@ from typing import Literal
 
 from hermes_sdk import Plugin, ToolCall, ToolError
 
-from .dashboard import store
+from .dashboard import projects, store
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,8 @@ PROJECT_MANAGER = "project-manager"
 ROLES = {CEO: "CEO", PROJECT_MANAGER: "Project Manager"}
 
 SUBJECT_LIMIT = 160
+NAME_LIMIT = 60
+REPORT_LIMIT = 500
 
 
 class Refused(Exception):
@@ -43,6 +45,7 @@ class Caller:
     database: Path
     emit: Callable[[str, dict], object]
     subagent: bool = False
+    home: Path = Path()  # the Hermes home all agents share
 
     @property
     def scope(self) -> str | None:
@@ -75,19 +78,99 @@ def pm_ping(caller: Caller) -> dict:
 def list_projects(caller: Caller) -> dict:
     """List the Pm-ai-hub projects you may see, each with its Project Manager. The CEO sees every
     project, a Project Manager only its own. These are not Hermes' own coding projects."""
-    return {"projects": store.list_projects(caller.database, only=caller.scope)}
+    return {"projects": [_for_agent(row) for row in store.list_projects(caller.database, only=caller.scope)]}
 
 
 def get_project(caller: Caller, project: str | None = None) -> dict:
-    """Read one Pm-ai-hub project. `project` is the short name from list_projects. A Project Manager
-    can leave it out to read its own project."""
+    """Read one Pm-ai-hub project: its goal, brief, folder, status and latest report. `project` is the short
+    name from list_projects. A Project Manager can leave it out to read its own project."""
     wanted = project or caller.scope
     if wanted is None:
         raise Refused("Say which project. Call list_projects to see the short names.")
+    found = _find_project(caller, wanted)
+    return {"project": {**_for_agent(found), "folder": str(projects.folder(caller.home, wanted)),
+                        "brief": projects.read_brief(caller.home, wanted)}}
+
+
+def _find_project(caller: Caller, wanted: str) -> dict:
     found = store.list_projects(caller.database, only=wanted)
     if not found:
         raise Refused(f"There is no project '{wanted}'. Call list_projects to see the short names.")
-    return {"project": found[0]}
+    return found[0]
+
+
+def _for_agent(row: dict) -> dict:
+    shown = {name: row[name] for name in ("project", "name", "goal", "status", "report", "project_manager")}
+    return {**shown, "archived": row["archived_at"] is not None, "requests_waiting_for_owner": row["needs_you"]}
+
+
+def propose_project(caller: Caller, name: str, goal: str, brief: str) -> dict:
+    """Propose a new project to the owner. It creates nothing: the proposal goes to the CEO Inbox, and only the
+    owner's approval creates the project with its folder, its brief and a Project Manager. Calling it again with
+    the same name replaces a proposal that is still waiting.
+
+    name: a short name for the project, at most 60 characters.
+    goal: what the owner wants to achieve, in one sentence.
+    brief: the full brief in Markdown with Goal, Result, Done when, Limits and Open points. The Project Manager
+    works from this text alone."""
+    name, goal, brief = " ".join(name.split()), " ".join(goal.split()), brief.strip()
+    if not name or not goal or not brief:
+        raise Refused("Give a name, a goal and a brief.")
+    if len(name) > NAME_LIMIT:
+        raise Refused(f"The name can have at most {NAME_LIMIT} characters.")
+    if any(row["name"].casefold() == name.casefold() for row in store.list_projects(caller.database)):
+        raise Refused(f"There is already a project named '{name}'. Call list_projects, or choose another name.")
+    return _send_to_owner(caller, "approval", "normal", f'Set up the project "{name}"?', f"Goal: {goal}\n\n{brief}",
+                          "project", {"name": name, "goal": goal, "brief": brief})
+
+
+def update_brief(caller: Caller, project: str, brief: str) -> dict:
+    """Replace the brief of a project. Only when the owner asked for the change. `project` is the short name from
+    list_projects. `brief` is the whole new text in Markdown, not only the changed part."""
+    _find_project(caller, project)
+    if not brief.strip():
+        raise Refused("Give the whole new brief.")
+    projects.write_brief(caller.home, project, brief)
+    caller.announce("projects.changed", {"project": project})
+    return {"ok": True, "next": "The Project Manager gets no message about this. Tell the owner to mention the change "
+                                "in the project's chat."}
+
+
+def submit_plan(caller: Caller, plan: str) -> dict:
+    """Send the plan for your project to the owner and wait for the approval. Call it before you start any work,
+    and again when scope, cost or deadline have to change. A new plan replaces one that is still waiting.
+
+    plan: the steps in order, the files you will create, what you need, and the risks. Markdown, one page at most."""
+    if not plan.strip():
+        raise Refused("Give the plan.")
+    name = _find_project(caller, caller.scope)["name"]
+    return _send_to_owner(caller, "approval", "normal", f"Plan for {name}", plan.strip(), "plan")
+
+
+def report_status(caller: Caller, summary: str) -> dict:
+    """Report where your project stands. The owner and the CEO see it in the projects list. It replaces your last
+    report and asks nothing.
+
+    summary: one or two sentences: what is done, what comes next, what blocks you."""
+    summary = " ".join(summary.split())
+    if not summary or len(summary) > REPORT_LIMIT:
+        raise Refused(f"Give a summary of at most {REPORT_LIMIT} characters.")
+    store.report_project(caller.database, caller.scope, summary)
+    caller.announce("projects.changed", {"project": caller.scope})
+    return {"ok": True}
+
+
+def submit_result(caller: Caller, summary: str) -> dict:
+    """Hand in the finished work of your project. The project is finished only when the owner approves it.
+
+    summary: what you made, the files with their names, how it meets each "Done when" point, and what is open."""
+    if not summary.strip():
+        raise Refused("Give a summary of the result.")
+    found = _find_project(caller, caller.scope)
+    if found["status"] != "working":
+        raise Refused("The project is already finished." if found["status"] == "finished" else
+                      "The owner has not approved a plan yet. Send your plan with submit_plan first.")
+    return _send_to_owner(caller, "approval", "normal", f"Result of {found['name']}", summary.strip(), "result")
 
 
 def list_roles(caller: Caller) -> dict:
@@ -114,18 +197,26 @@ def ask_owner(caller: Caller, kind: Literal["approval", "information"], subject:
     subject: one sentence that says what you need. The owner sees only this line in the list.
     body: what you want to do or know, why, and what happens after a yes or a no.
     priority: "urgent" only when work stands still or damage is near, "high" when it blocks you soon."""
+    return _send_to_owner(caller, kind, priority, subject, body)
+
+
+def _send_to_owner(caller: Caller, kind: str, priority: str, subject: str, body: str, purpose: str | None = None,
+                   proposal: dict | None = None) -> dict:
     if caller.subagent:
         raise Refused("A subagent cannot ask the owner, because the answer would not reach it. "
                       "End your work and tell the agent that started you what has to be asked.")
     if not caller.session_id:
-        raise Refused("ask_owner only works inside a chat, because the answer comes back into it.")
+        raise Refused("This only works inside a chat, because the owner's answer comes back into it.")
     subject, body = " ".join(subject.split()), body.strip()
     if not subject or not body:
         raise Refused("Give a subject and a body.")
     if len(subject) > SUBJECT_LIMIT:
         raise Refused(f"The subject is one line of at most {SUBJECT_LIMIT} characters. Move the details to the body.")
-    row, added = store.add_request(caller.database, caller.agent, caller.role, caller.project, caller.session_id,
-                                   kind, priority, subject, body)
+    try:
+        row, added = store.add_request(caller.database, caller.agent, caller.role, caller.project, caller.session_id,
+                                       kind, priority, subject, body, purpose, proposal)
+    except LookupError as refusal:
+        raise Refused(str(refusal)) from refusal
     if added:
         caller.announce("requests.changed", {"id": row["id"]})
     return {"request": row["id"], "status": "waiting for the owner", "next":
@@ -144,6 +235,7 @@ class Entry:
     summary: str
     roles: frozenset[str] | None  # None: any agent that has the plugin, with or without a role
     needs_owner: bool = False
+    changes: bool = False  # refused for an archived project
 
     @property
     def name(self) -> str:
@@ -157,8 +249,15 @@ TOOLS = (
     Entry(pm_ping, "Leave a ping on the Pm-ai-hub page", roles=None),
     Entry(list_projects, "List the Pm-ai-hub projects you may see", roles=frozenset({CEO, PROJECT_MANAGER})),
     Entry(get_project, "Read one Pm-ai-hub project", roles=frozenset({CEO, PROJECT_MANAGER})),
+    Entry(propose_project, "Propose a new project to the owner", roles=frozenset({CEO}), needs_owner=True, changes=True),
+    Entry(update_brief, "Replace the brief of a project", roles=frozenset({CEO}), changes=True),
+    Entry(submit_plan, "Send the plan for your project to the owner", roles=frozenset({PROJECT_MANAGER}),
+          needs_owner=True, changes=True),
+    Entry(report_status, "Report where your project stands", roles=frozenset({PROJECT_MANAGER}), changes=True),
+    Entry(submit_result, "Hand in the finished work of your project", roles=frozenset({PROJECT_MANAGER}),
+          needs_owner=True, changes=True),
     Entry(ask_owner, "Ask the owner for an approval or an answer, before doing what you may not decide alone",
-          roles=frozenset({CEO, PROJECT_MANAGER})),
+          roles=frozenset({CEO, PROJECT_MANAGER}), changes=True),
     Entry(list_roles, "List the Pm-ai-hub roles and their tools", roles=frozenset({CEO})),
 )
 
@@ -180,7 +279,7 @@ def _guarded(entry: Entry) -> Callable[..., object]:
         member = store.find_agent(database, services.profile) or {"role": None, "project": None}
         caller = Caller(services.profile, member["role"], member["project"], ctx.session_id, database,
                         lambda event, payload: services.events.emit(event, payload),
-                        subagent=ctx.session.in_delegated_child())
+                        subagent=ctx.session.in_delegated_child(), home=projects.root(services.profile_home))
         # Logged before anything runs: a call that cannot be logged does not happen.
         call = store.start_call(database, caller.agent, caller.role, caller.project, caller.session_id,
                                 entry.name, json.dumps(arguments, default=str))
@@ -217,3 +316,8 @@ def _check(entry: Entry, caller: Caller, arguments: dict) -> None:
     wanted = arguments.get("project")
     if wanted is not None and caller.scope not in (None, wanted):
         raise Refused(f"You only have access to your own project, '{caller.scope}'.")
+    concerned = wanted or caller.project
+    if entry.changes and concerned:
+        found = store.list_projects(caller.database, only=concerned)
+        if found and found[0]["archived_at"] is not None:
+            raise Refused("This project is archived, so it can only be read. The owner can reopen it.")

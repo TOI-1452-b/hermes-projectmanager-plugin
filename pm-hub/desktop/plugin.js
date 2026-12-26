@@ -1,5 +1,5 @@
 /**
- * Pm-ai-hub, page half: the CEO Inbox and the ping page, each with a sidebar entry.
+ * Pm-ai-hub, page half: the CEO Inbox, Company Projects and the ping page, each with a sidebar entry.
  *
  * Hermes loads this file as it is, without a build step: plain JavaScript, no JSX, and imports only
  * from the plugin SDK and React.
@@ -8,6 +8,10 @@ import {
   Badge,
   Button,
   ConfirmDialog,
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -27,6 +31,7 @@ import {
   SelectTrigger,
   SelectValue,
   SIDEBAR_NAV_AREA,
+  Textarea,
   useQuery
 } from '@hermes/plugin-sdk'
 import { useState } from 'react'
@@ -38,7 +43,18 @@ const PINGS = ['pm-hub', 'pings']
 // (a terminal chat, a scheduled job) and a dropped connection.
 const POLL_MS = 15_000
 
+const LOAD_HELP =
+  'Check that the pm-hub plugin is switched on for the selected agent. After an update in the terminal, restart Hermes.'
+
 const CELL = 'border-b border-(--ui-stroke-secondary) px-3 py-2 text-left'
+
+function OutOfDate() {
+  return jsx('p', {
+    className: 'text-xs text-(--ui-text-tertiary)',
+    role: 'status',
+    children: 'The last refresh failed. This list may be out of date.'
+  })
+}
 
 function PingTable({ pings }) {
   return jsxs('table', {
@@ -93,7 +109,7 @@ function HubPage({ rest }) {
   } else if (isError) {
     body = jsx(EmptyState, {
       title: 'Could not load the pings',
-      description: 'Check that the pm-hub plugin is switched on for the selected agent.'
+      description: LOAD_HELP
     })
   } else {
     body = jsx(Loader, {})
@@ -104,11 +120,7 @@ function HubPage({ rest }) {
     children: [
       jsx('h1', { className: 'text-lg font-semibold', children: 'Pm-ai-hub' }),
       data && isError
-        ? jsx('p', {
-            className: 'text-xs text-(--ui-text-tertiary)',
-            role: 'status',
-            children: 'The last refresh failed. This list may be out of date.'
-          })
+        ? jsx(OutOfDate, {})
         : null,
       body
     ]
@@ -159,10 +171,25 @@ function deliver({ agent, delivery, session_id }) {
 
 const openChat = request => host.openSession(request.session_id, { profile: request.agent })
 
+// One slot for all messages about a setup, so an old error does not stay beside a later success.
+const SETUP_NOTICE = 'pm-hub-setup'
+
+/** A setup that failed and was undone. Shown in full, because Hermes shortens long errors. */
+class SetupError extends Error {
+  constructor(step, detail) {
+    super(`Could not ${step}`)
+    this.detail = detail
+  }
+}
+
 function attempt(work) {
   return Promise.resolve()
     .then(work)
-    .catch(error => host.notifyError(error, 'That did not work'))
+    .catch(error =>
+      error instanceof SetupError
+        ? host.notify({ id: SETUP_NOTICE, kind: 'error', title: error.message, message: error.detail })
+        : host.notifyError(error, 'That did not work')
+    )
 }
 
 function PriorityMenu({ onChange, request }) {
@@ -193,6 +220,10 @@ function PriorityMenu({ onChange, request }) {
 }
 
 function RequestActions({ onAsk, onSendAgain, request }) {
+  if (request.setup && !request.setup.late) {
+    return jsx('span', { className: 'text-xs text-(--ui-text-tertiary)', role: 'status', children: 'Setting up…' })
+  }
+
   if (request.status === 'needs_you' && request.kind === 'approval') {
     return jsxs(Fragment, {
       children: [
@@ -294,13 +325,20 @@ function InboxFilters({ inProject, onProject, onStatus, project, projects, reque
   })
 }
 
-function InboxPage({ load, refresh, rest }) {
-  const [status, setStatus] = useState('needs_you')
-  const [project, setProject] = useState(ALL)
-  const [asked, setAsked] = useState(null)
-  const { data, isError } = useQuery({ queryKey: REQUESTS, queryFn: load, refetchInterval: INBOX_POLL_MS })
+const CONFIRM = {
+  approved: { label: 'Approve', title: 'Approve this request?' },
+  denied: { label: 'Deny', title: 'Deny this request?' }
+}
 
-  const change = (request, path, body) => rest(`/requests/${request.id}/${path}`, { method: 'POST', body })
+/** The lines, with everything the owner can do on them. */
+function RequestList({ refresh, requests, rest }) {
+  const [asked, setAsked] = useState(null)
+  const [comment, setComment] = useState('')
+
+  const ask = next => {
+    setComment('')
+    setAsked(next)
+  }
 
   const send = request =>
     deliver(request).catch(() =>
@@ -310,16 +348,112 @@ function InboxPage({ load, refresh, rest }) {
       })
     )
 
-  // Saved first, sent second: if sending fails, the answer is not lost.
-  const answer = async ({ decision, request }) => {
+  const createProject = async request => {
+    host.notify({
+      id: SETUP_NOTICE,
+      kind: 'info',
+      message: 'Creating the project and its Project Manager. This can take a minute. Keep this window open.'
+    })
+    const working = setUp(rest, { leftover: request.setup?.id, request: request.id })
+    // Shows "Setting up…" on the line as soon as the setup is on record.
+    const soon = setTimeout(refresh, 500)
+
     try {
-      const saved = await change(request, 'answer', { decision })
+      const done = await working
+
+      await send(done.request)
+      await startAgent(rest, done.start).catch(() =>
+        host.notify({
+          kind: 'error',
+          message: 'The project is ready, but its Project Manager did not start. Open the project and press "Start the agent".'
+        })
+      )
+      host.notify({ id: SETUP_NOTICE, kind: 'success', message: 'The project is ready. Its Project Manager sends you a plan next.' })
+    } finally {
+      clearTimeout(soon)
+    }
+  }
+
+  const decide = async ({ decision, request }) => {
+    try {
+      if (request.purpose === 'project' && decision === 'approved') {
+        await createProject(request)
+
+        return
+      }
+
+      if (request.setup) {
+        await undoSetup(rest, request.setup.id)
+      }
+
+      // Saved first, sent second: if sending fails, the answer is not lost.
+      const body = comment.trim() && decision === 'denied' ? { decision, comment: comment.trim() } : { decision }
+      const saved = await post(rest, `/requests/${request.id}/answer`, body)
 
       await send(saved.request)
     } finally {
       await refresh()
     }
   }
+
+  return jsxs(Fragment, {
+    children: [
+      jsx('ul', {
+        children: requests.map(request =>
+          jsx(
+            RequestLine,
+            {
+              onAsk: ask,
+              onPriority: (row, priority) =>
+                attempt(() => post(rest, `/requests/${row.id}/priority`, { priority })).then(refresh),
+              onSendAgain: row => send(row).then(refresh),
+              request
+            },
+            request.id
+          )
+        )
+      }),
+      asked
+        ? jsx(ConfirmDialog, {
+            confirmLabel: CONFIRM[asked.decision].label,
+            description: asked.request.subject,
+            destructive: asked.decision === 'denied',
+            onClose: () => setAsked(null),
+            // Closes at once. The line and the messages show how it goes, and a setup can take a minute.
+            onConfirm: () => {
+              setAsked(null)
+              void attempt(() => decide(asked))
+            },
+            open: true,
+            title: CONFIRM[asked.decision].title,
+            children: jsxs(Fragment, {
+              children: [
+                jsx('p', {
+                  className: 'max-h-64 overflow-auto whitespace-pre-wrap text-sm text-(--ui-text-secondary)',
+                  children: asked.request.body
+                }),
+                asked.decision === 'denied'
+                  ? jsx(Textarea, {
+                      'aria-label': 'Comment for the agent',
+                      onChange: event => setComment(event.target.value),
+                      // The dialog confirms on Enter and on the space bar, also from in here.
+                      onKeyDown: event => event.key === 'Escape' || event.stopPropagation(),
+                      placeholder: 'What should change? (optional)',
+                      value: comment
+                    })
+                  : null
+              ]
+            })
+          })
+        : null
+    ]
+  })
+}
+
+function InboxPage({ load, refresh, rest }) {
+  const [status, setStatus] = useState('needs_you')
+  const [project, setProject] = useState(ALL)
+  const { data, isError } = useQuery({ queryKey: REQUESTS, queryFn: load, refetchInterval: INBOX_POLL_MS })
 
   let body
 
@@ -338,30 +472,13 @@ function InboxPage({ load, refresh, rest }) {
           requests: data.requests,
           status
         }),
-        shown.length
-          ? jsx('ul', {
-              children: shown.map(request =>
-                jsx(
-                  RequestLine,
-                  {
-                    onAsk: setAsked,
-                    onPriority: (row, priority) =>
-                      attempt(() => change(row, 'priority', { priority })).then(refresh),
-                    onSendAgain: row => send(row).then(refresh),
-                    request
-                  },
-                  request.id
-                )
-              )
-            })
-          : jsx(EmptyState, { title: EMPTY[status] })
+        // Always there, so that a dialog stays open when the last line leaves the list.
+        jsx(RequestList, { refresh, requests: shown, rest }),
+        shown.length ? null : jsx(EmptyState, { title: EMPTY[status] })
       ]
     })
   } else if (isError) {
-    body = jsx(EmptyState, {
-      title: 'Could not load the requests',
-      description: 'Check that the pm-hub plugin is switched on for the selected agent.'
-    })
+    body = jsx(EmptyState, { title: 'Could not load the requests', description: LOAD_HELP })
   } else {
     body = jsx(Loader, {})
   }
@@ -370,31 +487,404 @@ function InboxPage({ load, refresh, rest }) {
     className: 'flex h-full flex-col gap-4 overflow-auto p-6',
     children: [
       jsx('h1', { className: 'text-lg font-semibold', children: 'CEO Inbox' }),
-      data && isError
-        ? jsx('p', {
-            className: 'text-xs text-(--ui-text-tertiary)',
-            role: 'status',
-            children: 'The last refresh failed. This list may be out of date.'
+      data && isError ? jsx(OutOfDate, {}) : null,
+      body
+    ]
+  })
+}
+
+// --- creating an agent -----------------------------------------------------------------------------
+
+const PROJECTS_PATH = '/company-projects'
+const PROJECTS = ['pm-hub', 'projects']
+// Hermes installs its standard plugins for every new agent, and the switch waits for that.
+const CREATE_TIMEOUT_MS = 180_000
+
+const post = (rest, path, body) => rest(path, { method: 'POST', body })
+
+/** Why a call failed. Hermes puts the server's answer, JSON and all, into the message. */
+function reason(error) {
+  const text = error?.message || String(error)
+  const [, detail] = /"detail"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(text) || []
+
+  return detail ? JSON.parse(detail) : text
+}
+
+/** Remove everything an unfinished setup made. */
+async function undoSetup(rest, setup) {
+  const { delete_agent: agent } = await post(rest, `/setups/${setup}/undo`)
+
+  if (agent) {
+    await host.deleteProfile(agent)
+    await post(rest, `/setups/${setup}/undo`)
+  }
+}
+
+/** Create the Project Manager of an approved proposal, or the CEO when there is no request. Only the last
+ *  step saves the project and the approval, so a failure before it can be undone completely. */
+async function setUp(rest, { leftover, request = null }) {
+  if (leftover) {
+    await undoSetup(rest, leftover)
+  }
+
+  const setup = await post(rest, '/setups', { request })
+  let step = 'create the agent'
+
+  try {
+    await host.request(
+      'profiles.create',
+      { name: setup.agent, description: setup.description, soul: setup.soul, no_alias: true },
+      CREATE_TIMEOUT_MS
+    )
+    step = request ? 'create the project folder' : 'prepare the agent'
+    await post(rest, `/setups/${setup.id}/files`)
+    // The name Hermes shows for the agent. Not worth failing for.
+    await host
+      .request('profiles.configure', { name: setup.agent, ui_meta: { 'hermes-bots': { title: setup.title } } })
+      .catch(() => undefined)
+    step = 'switch the plugin on for the agent'
+    await host.request(
+      'plugins.manage',
+      { action: 'toggle', name: 'pm-hub', enable: true, profile: setup.agent },
+      CREATE_TIMEOUT_MS
+    )
+    step = 'save the setup'
+
+    return await post(rest, `/setups/${setup.id}/finish`)
+  } catch (error) {
+    let left = 'Nothing was left behind.'
+
+    try {
+      await undoSetup(rest, setup.id)
+    } catch (failure) {
+      left = `Undoing it failed too: ${reason(failure)}`
+    }
+
+    throw new SetupError(step, `${reason(error)} ${left}`)
+  }
+}
+
+/** Open the first chat of a new agent and send its first message. */
+async function startAgent(rest, start) {
+  const chat = await host.request('session.create', { profile: start.agent, title: start.title, cwd: start.cwd })
+  const session = chat.stored_session_id || chat.session_id
+  const save = started => post(rest, `/agents/${start.agent}/chat`, { session_id: session, started })
+
+  await save(false)
+  await host.request('prompt.submit', {
+    session_id: session,
+    profile: start.agent,
+    text: start.message,
+    submission_id: start.submission_id
+  })
+  await save(true)
+
+  return session
+}
+
+// --- Company Projects ------------------------------------------------------------------------------
+
+const PROJECT_STATUS = { planning: 'Planning', working: 'Working', finished: 'Finished' }
+const PROJECT_BADGE = { planning: 'muted', working: 'default', finished: 'outline' }
+
+const openAgentChat = agent => host.openSession(agent.chat_session, { profile: agent.agent })
+const managerOf = project => ({ agent: project.project_manager, chat_session: project.chat_session })
+
+function fileSize(bytes) {
+  return bytes < 1024 ? `${bytes} B` : bytes < 1024 ** 2 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`
+}
+
+function saveFile({ base64, name }) {
+  const bytes = Uint8Array.from(atob(base64), letter => letter.charCodeAt(0))
+  const address = URL.createObjectURL(new Blob([bytes]))
+  const link = Object.assign(document.createElement('a'), { download: name, href: address })
+
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(address), 10_000)
+}
+
+function Section({ children, title }) {
+  return jsxs('section', {
+    className: 'flex flex-col gap-2',
+    children: [jsx('h2', { className: 'text-sm font-semibold', children: title }), children]
+  })
+}
+
+const quiet = text => jsx('p', { className: 'text-sm text-(--ui-text-tertiary)', children: text })
+
+/** The chat with an agent, or the button that starts an agent whose first message was never sent. */
+function ChatButton({ agent, label, onStart, start }) {
+  return start
+    ? jsx(Button, { onClick: () => onStart(start), size: 'sm', children: 'Start the agent' })
+    : jsx(Button, { onClick: () => attempt(() => openAgentChat(agent)), size: 'sm', children: label })
+}
+
+function CeoBar({ busy, ceo, onCreate, onStart, setup }) {
+  if (ceo) {
+    return jsx(ChatButton, { agent: ceo, label: 'Talk to the CEO', onStart, start: ceo.start })
+  }
+
+  const running = busy || (setup && !setup.late)
+
+  return jsx(Button, {
+    disabled: Boolean(running),
+    onClick: () => onCreate(setup?.id),
+    size: 'sm',
+    children: running ? 'Creating the CEO…' : 'Create the CEO'
+  })
+}
+
+function ProjectLine({ onOpen, project }) {
+  return jsx('li', {
+    className: 'border-b border-(--ui-stroke-secondary) text-sm',
+    children: jsxs(RowButton, {
+      className: 'flex min-h-10 w-full items-center gap-3 px-2 py-1.5 text-left',
+      onClick: () => onOpen(project.project),
+      children: [
+        jsx('span', { className: 'w-44 shrink-0 truncate font-medium', children: project.name }),
+        jsx('span', {
+          className: 'w-36 shrink-0 truncate text-(--ui-text-secondary)',
+          children: project.project_manager || 'No Project Manager'
+        }),
+        jsx('span', {
+          className: 'min-w-0 flex-1 truncate text-(--ui-text-secondary)',
+          title: project.report || undefined,
+          children: project.report || 'No report yet'
+        }),
+        project.needs_you
+          ? jsx(Badge, { className: 'shrink-0', variant: 'warn', children: `${project.needs_you} need${project.needs_you === 1 ? 's' : ''} you` })
+          : null,
+        jsx(Badge, {
+          className: 'shrink-0',
+          variant: PROJECT_BADGE[project.status],
+          children: PROJECT_STATUS[project.status]
+        })
+      ]
+    })
+  })
+}
+
+function ProjectFiles({ files, more, onOpen, onSave }) {
+  if (!files.length) {
+    return quiet('No files yet.')
+  }
+
+  return jsxs(Fragment, {
+    children: [
+      jsx('ul', {
+        children: files.map(file =>
+          jsxs(
+            'li',
+            {
+              className: 'flex items-center gap-3 border-b border-(--ui-stroke-secondary) py-1 text-sm',
+              children: [
+                jsx(RowButton, {
+                  className: 'min-w-0 flex-1 truncate text-left',
+                  onClick: () => onOpen(file.path),
+                  children: file.path
+                }),
+                jsx('span', {
+                  className: 'shrink-0 text-xs text-(--ui-text-tertiary)',
+                  children: `${fileSize(file.size)} · ${formatAgo(file.changed_at, AGO)}`
+                }),
+                jsx(Button, { onClick: () => onSave(file.path), size: 'xs', variant: 'secondary', children: 'Download' })
+              ]
+            },
+            file.path
+          )
+        )
+      }),
+      more ? quiet('Only the first files are shown.') : null
+    ]
+  })
+}
+
+function ProjectPage({ inbox, onArchive, onBack, onStart, project, rest }) {
+  const [file, setFile] = useState(null)
+  const { data, isError } = useQuery({
+    queryKey: [...PROJECTS, project.project],
+    queryFn: () => rest(`/projects/${project.project}`),
+    refetchInterval: POLL_MS
+  })
+  const read = path => rest(`/projects/${project.project}/file?path=${encodeURIComponent(path)}`)
+  const missing = isError ? quiet('Could not load this.') : jsx(Loader, {})
+
+  return jsxs(Fragment, {
+    children: [
+      jsxs('div', {
+        className: 'flex flex-wrap items-center gap-3',
+        children: [
+          jsx(Button, { onClick: onBack, size: 'sm', variant: 'secondary', children: 'All projects' }),
+          jsx('h1', { className: 'text-lg font-semibold', children: project.name }),
+          jsx(Badge, { variant: PROJECT_BADGE[project.status], children: PROJECT_STATUS[project.status] }),
+          project.archived_at ? jsx(Badge, { variant: 'muted', children: 'Archived' }) : null,
+          jsx('span', { className: 'flex-1' }),
+          project.project_manager
+            ? jsx(ChatButton, {
+                agent: managerOf(project),
+                label: 'Chat with the Project Manager',
+                onStart,
+                start: project.start
+              })
+            : null,
+          jsx(Button, {
+            onClick: () => onArchive(project),
+            size: 'sm',
+            variant: 'secondary',
+            children: project.archived_at ? 'Reopen' : 'Archive'
           })
-        : null,
-      body,
-      asked
-        ? jsx(ConfirmDialog, {
-            confirmLabel: asked.decision === 'approved' ? 'Approve' : 'Deny',
-            description: asked.request.subject,
-            destructive: asked.decision === 'denied',
-            dismissOnConfirm: true,
-            onClose: () => setAsked(null),
-            onConfirm: () => answer(asked),
+        ]
+      }),
+      jsx(Section, {
+        title: 'Latest report',
+        children: project.report
+          ? jsx('p', { className: 'text-sm', children: `${project.report} (${formatAgo(project.reported_at, AGO)})` })
+          : quiet('No report yet.')
+      }),
+      jsx(Section, { title: 'Requests', children: inbox }),
+      jsx(Section, {
+        title: 'Brief',
+        children: data
+          ? data.brief
+            ? jsx('div', {
+                className: 'max-h-96 overflow-auto whitespace-pre-wrap text-sm text-(--ui-text-secondary)',
+                children: data.brief
+              })
+            : quiet('The file brief.md is missing.')
+          : missing
+      }),
+      jsx(Section, {
+        title: 'Files',
+        children: data
+          ? jsx(ProjectFiles, {
+              files: data.files,
+              more: data.more,
+              onOpen: path => attempt(async () => setFile(await read(path))),
+              onSave: path => attempt(async () => saveFile(await read(path)))
+            })
+          : missing
+      }),
+      jsx(Section, {
+        title: 'Access',
+        children: quiet(
+          `${project.project_manager || 'No Project Manager'} works in ${data?.folder || 'the project folder'}. ` +
+            'It is told to ask you before it touches anything else. That is not blocked technically yet.'
+        )
+      }),
+      file
+        ? jsx(Dialog, {
+            onOpenChange: open => open || setFile(null),
             open: true,
-            title: asked.decision === 'approved' ? 'Approve this request?' : 'Deny this request?',
-            children: jsx('p', {
-              className: 'max-h-64 overflow-auto whitespace-pre-wrap text-sm text-(--ui-text-secondary)',
-              children: asked.request.body
+            children: jsxs(DialogContent, {
+              className: 'max-w-3xl',
+              children: [
+                jsx(DialogHeader, { children: jsx(DialogTitle, { children: file.name }) }),
+                file.text === null
+                  ? quiet('This file is not text. Download it to open it.')
+                  : jsx('pre', { className: 'max-h-[60vh] overflow-auto whitespace-pre-wrap text-xs', children: file.text })
+              ]
             })
           })
         : null
     ]
+  })
+}
+
+function ProjectsPage({ load, refresh, rest }) {
+  const [open, setOpen] = useState(null)
+  const [archived, setArchived] = useState('active')
+  const [busy, setBusy] = useState(false)
+  const { data, isError } = useQuery({
+    queryKey: PROJECTS,
+    queryFn: () => rest('/projects'),
+    refetchInterval: INBOX_POLL_MS
+  })
+  const inbox = useQuery({ queryKey: REQUESTS, queryFn: load, refetchInterval: INBOX_POLL_MS })
+
+  const start = message =>
+    attempt(async () => {
+      const session = await startAgent(rest, message)
+
+      await host.openSession(session, { profile: message.agent })
+    }).then(refresh)
+
+  const createCeo = async leftover => {
+    setBusy(true)
+    host.notify({ id: SETUP_NOTICE, kind: 'info', message: 'Creating the CEO. This can take a minute. Keep this window open.' })
+    await attempt(async () => {
+      const done = await setUp(rest, { leftover })
+
+      await startAgent(rest, done.start)
+      host.notify({ id: SETUP_NOTICE, kind: 'success', message: 'The CEO is ready.' })
+    })
+    setBusy(false)
+    await refresh()
+  }
+
+  const project = data?.projects.find(row => row.project === open)
+  let body
+
+  if (project) {
+    const requests = inbox.data?.requests.filter(request => request.project === project.project) || []
+
+    body = jsx(ProjectPage, {
+      inbox: requests.length ? jsx(RequestList, { refresh, requests, rest }) : quiet('No requests yet.'),
+      onArchive: row =>
+        attempt(() => post(rest, `/projects/${row.project}/${row.archived_at ? 'reopen' : 'archive'}`)).then(refresh),
+      onBack: () => setOpen(null),
+      onStart: start,
+      project,
+      rest
+    })
+  } else if (data) {
+    const shown = data.projects.filter(row => Boolean(row.archived_at) === (archived === 'archived'))
+    const hidden = data.projects.some(row => row.archived_at)
+
+    body = jsxs(Fragment, {
+      children: [
+        jsxs('div', {
+          className: 'flex flex-wrap items-center gap-3',
+          children: [
+            jsx('h1', { className: 'text-lg font-semibold', children: 'Company Projects' }),
+            hidden || archived === 'archived'
+              ? jsx(SegmentedControl, {
+                  onChange: setArchived,
+                  options: [
+                    { id: 'active', label: 'Active' },
+                    { id: 'archived', label: 'Archived' }
+                  ],
+                  sizing: 'content',
+                  value: archived
+                })
+              : null,
+            jsx('span', { className: 'flex-1' }),
+            jsx(CeoBar, { busy, ceo: data.ceo, onCreate: createCeo, onStart: start, setup: data.setup })
+          ]
+        }),
+        shown.length
+          ? jsx('ul', {
+              children: shown.map(row => jsx(ProjectLine, { onOpen: setOpen, project: row }, row.project))
+            })
+          : jsx(EmptyState, {
+              title: archived === 'archived' ? 'No archived projects' : 'No projects yet',
+              description:
+                archived === 'archived'
+                  ? undefined
+                  : data.ceo
+                    ? 'Tell the CEO what you want to achieve.'
+                    : 'Create the CEO first. Then tell the CEO what you want to achieve.'
+            })
+      ]
+    })
+  } else if (isError) {
+    body = jsx(EmptyState, { title: 'Could not load the projects', description: LOAD_HELP })
+  } else {
+    body = jsx(Loader, {})
+  }
+
+  return jsxs('div', {
+    className: 'flex h-full flex-col gap-5 overflow-auto p-6',
+    children: [data && isError ? jsx(OutOfDate, {}) : null, body]
   })
 }
 
@@ -443,6 +933,7 @@ export default {
       // A read that is already running may have missed the change, and a second one would only join it.
       await queryClient.cancelQueries({ queryKey: REQUESTS })
       await queryClient.fetchQuery({ queryKey: REQUESTS, queryFn: load, staleTime: 0 }).catch(() => undefined)
+      await queryClient.invalidateQueries({ queryKey: PROJECTS })
     }
 
     ctx.registerMany([
@@ -453,12 +944,28 @@ export default {
         data: { path: INBOX_PATH },
         render: () => jsx(InboxPage, { load, refresh, rest: ctx.rest })
       },
+      {
+        id: 'projects',
+        area: ROUTES_AREA,
+        title: 'Company Projects',
+        data: { path: PROJECTS_PATH },
+        render: () => jsx(ProjectsPage, { load, refresh, rest: ctx.rest })
+      },
+      {
+        id: 'projects-nav',
+        area: SIDEBAR_NAV_AREA,
+        order: 40,
+        data: { codicon: 'briefcase', label: 'Company Projects', path: PROJECTS_PATH }
+      },
       { id: 'page', area: ROUTES_AREA, title: 'Pm-ai-hub', data: { path: PATH }, render: () => jsx(HubPage, { rest: ctx.rest }) },
-      { id: 'nav', area: SIDEBAR_NAV_AREA, order: 40, data: { codicon: 'checklist', label: 'Pm-ai-hub', path: PATH } }
+      { id: 'nav', area: SIDEBAR_NAV_AREA, order: 41, data: { codicon: 'checklist', label: 'Pm-ai-hub', path: PATH } }
     ])
     showCount(0)
 
     ctx.onEvent('plugin.pm-hub.requests.changed', refresh)
+    ctx.onEvent('plugin.pm-hub.projects.changed', () => {
+      void queryClient.invalidateQueries({ queryKey: PROJECTS })
+    })
     ctx.setInterval(refresh, POLL_MS)
     void refresh()
   }

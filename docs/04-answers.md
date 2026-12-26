@@ -58,4 +58,6 @@ Write the function and add one line to `TOOLS`. Then run `hermes plugins manifes
 
 ## Does an update need a restart?
 
-**No.** Version 0.1.0 was installed from git in a running gateway, then updated to 0.2.0 with `hermes plugins update pm-hub`. The new tools worked in the next chat of the same gateway, and the old ping was still there. A chat that is already open keeps its old tool list.
+**For tools and hooks, no.** Version 0.1.0 was installed from git in a running gateway, then updated to 0.2.0 with `hermes plugins update pm-hub`. The new tools worked in the next chat of the same gateway, and the old ping was still there. A chat that is already open keeps its old tool list.
+
+**Correction (tickets 05 and 06): it depends on where you update.** An update with `hermes plugins update` in the terminal reloads tools and hooks, but the plugin's REST routes belong to the web part, which keeps the old ones. After the update to 0.3.0 the agent could ask, but the CEO Inbox got a 404 until the restart. The web part loads the new routes at once when it does the activation itself (`POST /api/dashboard/agent-plugins/activate`, tried locally: 404 before, 200 after, without a restart). So update with the button in the Webapp. After an update in the terminal, restart Hermes.

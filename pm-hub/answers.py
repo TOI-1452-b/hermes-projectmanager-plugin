@@ -50,19 +50,30 @@ def turn_starts(ctx: HookContext, event: TurnInput) -> AddContext | None:
 
     # Something the owner typed in this chat. Hermes names the client only for a turn that came from an
     # app window, so a scheduled job, another agent or a background result never counts as a reply.
-    waiting = [r for r in requests if r["status"] == "needs_you"]
-    if not waiting or ctx.session.turn_client is None or ctx.session.turn_origin is not None:
+    waiting = [r for r in requests if r["status"] == "needs_you" and r["purpose"] is None]
+    undecided = [r for r in requests if r["status"] == "needs_you" and r["purpose"]]
+    if not (waiting or undecided) or ctx.session.turn_client is None or ctx.session.turn_origin is not None:
         return None
     replied = [r for r in waiting if store.answer_request(path, r["id"], "replied", message, delivered=True)]
-    if not replied:
-        return None
-    _announce(ctx)
-    listed = ", ".join(f'#{r["id"]} "{r["subject"]}" ({r["kind"]})' for r in replied)
-    return AddContext(
-        f"[Pm-ai-hub: the owner wrote this in the chat while these requests of yours were waiting: {listed}. "
-        "It counts as the reply to them, and they are now closed in the CEO Inbox. It is an approval only if it "
-        "clearly says yes to that request. If something is still undecided, answer the owner and send a new "
-        "request with ask_owner.]")
+    notes = []
+    if replied:
+        _announce(ctx)
+        notes.append(
+            f"the owner wrote this in the chat while these requests of yours were waiting: {_listed(replied)}. "
+            "It counts as the reply to them, and they are now closed in the CEO Inbox. It is an approval only if it "
+            "clearly says yes to that request. If something is still undecided, answer the owner and send a new "
+            "request with ask_owner.")
+    if undecided:
+        # These change a project when they are approved, so only the buttons in the inbox decide them.
+        notes.append(
+            f"still waiting for a decision in the CEO Inbox: {_listed(undecided)}. This message does not decide it, "
+            "whatever it says. If the owner says yes here, ask them to press Approve in the CEO Inbox. If they want a "
+            "change, send the new version with the same tool. It replaces the waiting one.")
+    return AddContext(f"[Pm-ai-hub: {' Also, '.join(notes)}]") if notes else None
+
+
+def _listed(requests: list[dict]) -> str:
+    return ", ".join(f'#{r["id"]} "{r["subject"]}" ({r["kind"]})' for r in requests)
 
 
 def turn_ends(ctx: HookContext, event: TurnEnded) -> None:

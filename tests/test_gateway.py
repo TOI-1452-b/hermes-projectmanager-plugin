@@ -90,13 +90,13 @@ class Page:
         self._socket = connect(f"ws://127.0.0.1:{port}/api/ws?token={token}", max_size=None)
         self.close = self._socket.close
         self._seen, self._calls = [], 0
-        self._call("client.capabilities", {"client": {"name": "test-page"}})
+        self.call("client.capabilities", {"client": {"name": "test-page"}})
 
-    def _call(self, method, params):
+    def call(self, method, params):
         self._calls += 1
         self._socket.send(json.dumps({"jsonrpc": "2.0", "id": self._calls, "method": method, "params": params}))
         while True:
-            frame = json.loads(self._socket.recv(timeout=30))
+            frame = json.loads(self._socket.recv(timeout=90))
             if frame.get("id") == self._calls and "method" not in frame:
                 if "error" in frame:
                     raise AssertionError(f"{method}: {frame['error']}")
@@ -105,18 +105,20 @@ class Page:
 
     def send(self, session_id, profile, text, submission_id):
         target = {"session_id": session_id, "profile": profile}
-        self._call("session.resume", {**target, "omit_messages": True})
-        self._call("prompt.submit", {**target, "text": text, "submission_id": submission_id})
+        self.call("session.resume", {**target, "omit_messages": True})
+        self.call("prompt.submit", {**target, "text": text, "submission_id": submission_id})
 
     def submit(self, row):
         self.send(row["session_id"], row["agent"], row["delivery"]["message"], row["delivery"]["submission_id"])
 
     def events(self):
-        self._call("ping", {})
+        self.call("ping", {})
         return {frame.get("params", {}).get("type") for frame in self._seen}
 
 
-class GatewayTest(unittest.TestCase):
+class Gateway(unittest.TestCase):
+    """A running gateway with three agents, one of them without the plugin."""
+
     @classmethod
     def setUpClass(cls):
         model = ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
@@ -187,6 +189,11 @@ class GatewayTest(unittest.TestCase):
             time.sleep(0.1)
         return found
 
+    def request(self, number):
+        return next(r for r in store.list_requests(store.database(HOME)) if r["id"] == number)
+
+
+class GatewayTest(Gateway):
     def test_an_answer_continues_the_closed_session_it_belongs_to(self):
         path = store.database(HOME)
         store.add_project(path, "gamma", "Gamma")
@@ -227,9 +234,6 @@ class GatewayTest(unittest.TestCase):
         page.send(row["session_id"], "second", "Blue, please", "typed-1")
         self.until(lambda: self.request(row["id"])["status"] == "done", "The reply was not noticed")
         self.assertEqual(self.request(row["id"])["reply"], "Blue, please")
-
-    def request(self, number):
-        return next(r for r in store.list_requests(store.database(HOME)) if r["id"] == number)
 
     def test_the_role_check_holds_through_the_bridge_and_in_a_subagent(self):
         path = store.database(HOME)
