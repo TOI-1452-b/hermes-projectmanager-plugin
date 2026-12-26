@@ -1,0 +1,183 @@
+"""The tool layer: every Pm-ai-hub tool, who may use it, and the check that runs on every call.
+
+To add a tool, write its function and add one line to ``TOOLS``. Then run
+``hermes plugins manifest pm-hub`` so ``plugin.yaml`` lists it.
+
+A handler gets a ``Caller``, never the raw call. Who is calling comes from Hermes and the hub's own
+database, so nothing the model writes can change it.
+"""
+
+import json
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from inspect import Parameter, Signature, signature
+from pathlib import Path
+
+from hermes_sdk import Plugin, ToolCall, ToolError
+
+from .dashboard import store
+
+logger = logging.getLogger(__name__)
+
+CEO = "ceo"
+PROJECT_MANAGER = "project-manager"
+ROLES = {CEO: "CEO", PROJECT_MANAGER: "Project Manager"}
+
+
+class Refused(Exception):
+    """The call is not allowed or cannot work. The agent reads the message."""
+
+
+@dataclass(frozen=True)
+class Caller:
+    """The agent behind a call. ``role`` is None for an agent that is not part of Pm-ai-hub."""
+
+    agent: str
+    role: str | None
+    project: str | None
+    session_id: str
+    database: Path
+    emit: Callable[[str, dict], object]
+
+    @property
+    def scope(self) -> str | None:
+        """The one project this agent may see, or None for the CEO, who sees all of them."""
+        if self.role == CEO:
+            return None
+        if self.project is None:
+            raise Refused("You are not assigned to a project.")
+        return self.project
+
+    def announce(self, event: str, payload: dict) -> None:
+        """Tell open pages about a change. Without the event they find it on their next poll."""
+        try:
+            self.emit(event, payload)
+        except RuntimeError:
+            logger.debug("pm-hub: no event service here", exc_info=True)
+
+
+# --- the tools ---------------------------------------------------------------------------------
+
+
+def pm_ping(caller: Caller) -> dict:
+    """Leave a ping on the Pm-ai-hub page. Use it when the user asks you to ping the hub or to
+    check that Pm-ai-hub works. It records which agent called, in which session, and when."""
+    row = store.add_ping(caller.database, caller.agent, caller.session_id)
+    caller.announce("ping.added", {"id": row["id"]})
+    return {"ok": True, "ping": row}
+
+
+def list_projects(caller: Caller) -> dict:
+    """List the Pm-ai-hub projects you may see, each with its Project Manager. The CEO sees every
+    project, a Project Manager only its own. These are not Hermes' own coding projects."""
+    return {"projects": store.list_projects(caller.database, only=caller.scope)}
+
+
+def get_project(caller: Caller, project: str | None = None) -> dict:
+    """Read one Pm-ai-hub project. `project` is the short name from list_projects. A Project Manager
+    can leave it out to read its own project."""
+    wanted = project or caller.scope
+    if wanted is None:
+        raise Refused("Say which project. Call list_projects to see the short names.")
+    found = store.list_projects(caller.database, only=wanted)
+    if not found:
+        raise Refused(f"There is no project '{wanted}'. Call list_projects to see the short names.")
+    return {"project": found[0]}
+
+
+def list_roles(caller: Caller) -> dict:
+    """List the Pm-ai-hub roles, the tools each one may use, and the agents that have it."""
+    agents = store.list_agents(caller.database)
+    return {"roles": [
+        {
+            "role": role,
+            "name": name,
+            "tools": [{"name": t.name, "needs_owner": t.needs_owner} for t in TOOLS if t.allows(role)],
+            "agents": [{"agent": a["agent"], "project": a["project"]} for a in agents if a["role"] == role],
+        }
+        for role, name in ROLES.items()
+    ]}
+
+
+# --- the registry ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One tool. Its name, description and inputs come from the handler."""
+
+    handler: Callable[..., dict]
+    summary: str
+    roles: frozenset[str] | None  # None: any agent that has the plugin, with or without a role
+    needs_owner: bool = False
+
+    @property
+    def name(self) -> str:
+        return self.handler.__name__
+
+    def allows(self, role: str | None) -> bool:
+        return self.roles is None or role in self.roles
+
+
+TOOLS = (
+    Entry(pm_ping, "Leave a ping on the Pm-ai-hub page", roles=None),
+    Entry(list_projects, "List the Pm-ai-hub projects you may see", roles=frozenset({CEO, PROJECT_MANAGER})),
+    Entry(get_project, "Read one Pm-ai-hub project", roles=frozenset({CEO, PROJECT_MANAGER})),
+    Entry(list_roles, "List the Pm-ai-hub roles and their tools", roles=frozenset({CEO})),
+)
+
+
+# --- the check ---------------------------------------------------------------------------------
+
+
+def register(plugin: Plugin, entries: tuple[Entry, ...] = TOOLS) -> None:
+    for entry in entries:
+        plugin.tool(toolset="pm_hub", summary=entry.summary)(_guarded(entry))
+
+
+def _guarded(entry: Entry) -> Callable[..., object]:
+    """The function Hermes calls: find the caller, log, check, then run the handler."""
+
+    def tool(ctx: ToolCall, **arguments: object) -> object:
+        services = ctx.services
+        database = store.database(services.profile_home)
+        member = store.find_agent(database, services.profile) or {"role": None, "project": None}
+        caller = Caller(services.profile, member["role"], member["project"], ctx.session_id, database,
+                        lambda event, payload: services.events.emit(event, payload))
+        # Logged before anything runs: a call that cannot be logged does not happen.
+        call = store.start_call(database, caller.agent, caller.role, caller.project, caller.session_id,
+                                entry.name, json.dumps(arguments, default=str))
+        try:
+            _check(entry, caller, arguments)
+            result = entry.handler(caller, **arguments)
+        except Refused as refusal:
+            store.finish_call(database, call, "refused", str(refusal))
+            return ToolError(str(refusal))
+        except Exception as error:
+            store.finish_call(database, call, "failed", f"{type(error).__name__}: {error}")
+            raise
+        store.finish_call(database, call, "ok", json.dumps(result, default=str))
+        return result
+
+    inputs = list(signature(entry.handler).parameters.values())[1:]
+    context = Parameter("ctx", Parameter.POSITIONAL_OR_KEYWORD, annotation=ToolCall)
+    tool.__signature__ = Signature([context, *inputs])
+    tool.__name__ = tool.__qualname__ = entry.name
+    tool.__doc__ = entry.handler.__doc__
+    return tool
+
+
+def _check(entry: Entry, caller: Caller, arguments: dict) -> None:
+    if not entry.allows(caller.role):
+        if caller.role is None:
+            raise Refused(f"{entry.name} is only for agents with a role in Pm-ai-hub, and you have none. "
+                          "Do not try again. Tell the user that the owner has to give you a role first.")
+        allowed = " or ".join(name for role, name in ROLES.items() if entry.allows(role))
+        raise Refused(f"{entry.name} is only for the {allowed}. You are the {ROLES.get(caller.role, caller.role)}. "
+                      "Do not try again. Continue with the tools of your role.")
+    # Every tool that takes a project is held to the caller's scope here, not in its handler. The
+    # answer is the same whether the other project exists or not.
+    wanted = arguments.get("project")
+    if wanted is not None and caller.scope not in (None, wanted):
+        raise Refused(f"You only have access to your own project, '{caller.scope}'.")

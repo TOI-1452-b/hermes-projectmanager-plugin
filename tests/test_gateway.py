@@ -1,10 +1,12 @@
-"""The whole path on a real gateway: two agents call pm_ping in a chat, the REST route shows both rows.
+"""The whole path on a real gateway: agents call the tools in a chat, the REST route and the log show it.
 
-The model is a small local stand-in that always answers "ping" with a call to pm_ping.
+The model is a small local stand-in. Asked "CALL <tool> <arguments>", it calls that tool once.
 """
 
+import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -21,6 +23,22 @@ HOME = Path(os.environ["HERMES_HOME"])
 HERMES = [os.environ["HERMES_TEST_PYTHON"], "-m", "hermes_cli.main"]
 
 
+def load_store():
+    spec = importlib.util.spec_from_file_location("pm_hub_store", PACKAGE / "dashboard" / "store.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+store = load_store()
+
+
+def ask(tool, arguments=None):
+    """A message that makes the stand-in model call one of our tools."""
+    # Hermes offers plugin tools through its tool_call bridge, not one by one.
+    return "CALL tool_call " + json.dumps({"calls": [{"name": tool, "arguments": arguments or {}}]})
+
+
 class FakeModel(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -32,9 +50,10 @@ class FakeModel(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["content-length"])))
         last = request["messages"][-1]
         message, finish = {"role": "assistant", "content": "Done."}, "stop"
-        # Hermes offers plugin tools through its tool_call bridge, not one by one.
-        if last["role"] == "user" and "ping" in json.dumps(last["content"]) and request.get("tools"):
-            call = {"name": "tool_call", "arguments": json.dumps({"calls": [{"name": "pm_ping", "arguments": {}}]})}
+        text = last["content"] if isinstance(last["content"], str) else json.dumps(last["content"])
+        wanted = re.search(r"CALL (\w+) (\{.*\})", text)
+        if last["role"] == "user" and wanted and request.get("tools"):
+            call = {"name": wanted[1], "arguments": wanted[2]}
             message["tool_calls"] = [{"index": 0, "id": f"call-{time.time_ns()}", "type": "function", "function": call}]
             finish = "tool_calls"
         reply = {"id": "x", "model": "fake", "created": 0}
@@ -118,10 +137,39 @@ class GatewayTest(unittest.TestCase):
         except OSError:
             return 0, None
 
+    def chat(self, agent, message):
+        chat = subprocess.run([*HERMES, "-p", agent, "-z", message], capture_output=True, text=True, timeout=60)
+        self.assertEqual(chat.returncode, 0, chat.stderr)
+
+    def test_the_role_check_holds_through_the_bridge_and_in_a_subagent(self):
+        path = store.database(HOME)
+        store.add_project(path, "alpha", "Alpha")
+        store.add_project(path, "beta", "Beta")
+        store.set_agent(path, "default", "ceo")
+        store.set_agent(path, "second", "project-manager", "alpha")
+        self.addCleanup(store.remove_agent, path, "default")
+        self.addCleanup(store.remove_agent, path, "second")
+
+        def log(tool):
+            return [(c["agent"], c["role"], c["outcome"]) for c in store.list_calls(path) if c["tool"] == tool]
+
+        self.chat("default", ask("list_roles"))
+        self.chat("second", ask("list_roles"))
+        self.chat("second", ask("get_project", {"project": "beta"}))
+        self.assertEqual(log("list_roles"), [("second", "project-manager", "refused"), ("default", "ceo", "ok")])
+        self.assertEqual(log("get_project"), [("second", "project-manager", "refused")])
+
+        # A subagent works for its parent and has the parent's role, no more.
+        self.chat("second", "CALL delegate_task " + json.dumps({"goal": ask("list_roles")}))
+        deadline = time.monotonic() + 20
+        while len(log("list_roles")) < 3 and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(log("list_roles")[0], ("second", "project-manager", "refused"))
+        self.assertEqual(len({c["session_id"] for c in store.list_calls(path) if c["tool"] == "list_roles"}), 3)
+
     def test_pings_from_two_agents_reach_the_page_route(self):
         for agent in ("default", "second"):
-            chat = subprocess.run([*HERMES, "-p", agent, "-z", "ping the hub"], capture_output=True, text=True, timeout=60)
-            self.assertEqual(chat.returncode, 0, chat.stderr)
+            self.chat(agent, ask("pm_ping"))
 
         status, body = self.get("/api/plugins/pm-hub/pings")
         self.assertEqual(status, 200)
