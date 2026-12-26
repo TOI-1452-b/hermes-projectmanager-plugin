@@ -1,5 +1,5 @@
 /**
- * Pm-ai-hub, page half: the CEO Inbox, Company Projects and the ping page, each with a sidebar entry.
+ * Pm-ai-hub, page half: the CEO Inbox, Company Projects, the Role Hub and the ping page, each with a sidebar entry.
  *
  * Hermes loads this file as it is, without a build step: plain JavaScript, no JSX, and imports only
  * from the plugin SDK and React.
@@ -24,6 +24,7 @@ import {
   queryClient,
   ROUTES_AREA,
   RowButton,
+  SearchField,
   SegmentedControl,
   Select,
   SelectContent,
@@ -31,6 +32,7 @@ import {
   SelectTrigger,
   SelectValue,
   SIDEBAR_NAV_AREA,
+  SIDEBAR_NAV_PREFS_AREA,
   Textarea,
   useQuery
 } from '@hermes/plugin-sdk'
@@ -520,6 +522,23 @@ async function undoSetup(rest, setup) {
   }
 }
 
+/** Run a Hermes command for one agent. These settings have no call of their own. */
+async function configure(agent, ...args) {
+  const { code, output } = await host.request('cli.exec', { argv: ['-p', agent, 'config', ...args] }, CREATE_TIMEOUT_MS)
+
+  if (code !== 0) {
+    throw new Error(output)
+  }
+
+  return output
+}
+
+/** Switch off what the role may not use, on every channel, and let the agent work in its own folder. */
+async function limit({ agent, folder, toolsets_off: off }) {
+  await configure(agent, 'set', 'agent.disabled_toolsets', JSON.stringify(off))
+  await configure(agent, 'set', 'terminal.cwd', folder)
+}
+
 /** Create the Project Manager of an approved proposal, or the CEO when there is no request. Only the last
  *  step saves the project and the approval, so a failure before it can be undone completely. */
 async function setUp(rest, { leftover, request = null }) {
@@ -542,6 +561,8 @@ async function setUp(rest, { leftover, request = null }) {
     await host
       .request('profiles.configure', { name: setup.agent, ui_meta: { 'hermes-bots': { title: setup.title } } })
       .catch(() => undefined)
+    step = 'limit the tools of the agent'
+    await limit(setup)
     step = 'switch the plugin on for the agent'
     await host.request(
       'plugins.manage',
@@ -768,7 +789,7 @@ function ProjectPage({ inbox, onArchive, onBack, onStart, project, rest }) {
         title: 'Access',
         children: quiet(
           `${project.project_manager || 'No Project Manager'} works in ${data?.folder || 'the project folder'}. ` +
-            'It is told to ask you before it touches anything else. That is not blocked technically yet.'
+            'It cannot read or write anything else, and it has no shell.'
         )
       }),
       file
@@ -888,6 +909,102 @@ function ProjectsPage({ load, refresh, rest }) {
   })
 }
 
+// --- Role Hub --------------------------------------------------------------------------------------
+
+const ROLES_PATH = '/role-hub'
+const ROLES = ['pm-hub', 'roles']
+
+/** Whether somebody changed what the role controls in the agent's settings. */
+async function wasChanged({ agent, soul, toolsets_off: off }) {
+  const [described, setting] = await Promise.all([
+    host.request('profiles.describe', { name: agent }),
+    configure(agent, 'get', 'agent.disabled_toolsets').catch(() => '')
+  ])
+  const disabled = new Set(setting.split(/[^a-z_]+/))
+
+  return described.soul.trim() !== soul.trim() || off.some(name => !disabled.has(name))
+}
+
+/** Give the agents what their role says: after an update of a role, and with `look` also after a change in the
+ *  settings. The wall holds in the meantime, because it does not depend on these settings. */
+async function applyRoles(rest, look) {
+  const { agents } = await rest('/roles')
+
+  for (const agent of agents) {
+    if (agent.up_to_date && !(look && (await wasChanged(agent)))) {
+      continue
+    }
+
+    await limit(agent)
+    await host.request('profiles.configure', { name: agent.agent, soul: agent.soul })
+    await post(rest, `/agents/${agent.agent}/role`, { version: agent.version })
+    host.notify({
+      // A warning stays until the owner closes it.
+      kind: agent.up_to_date ? 'warning' : 'info',
+      message: agent.up_to_date
+        ? `The settings of ${agent.agent} did not fit its role, ${agent.role}. They were put back.`
+        : `${agent.agent} now has the current rules of its role, ${agent.role}.`
+    })
+  }
+}
+
+function RoleHub({ rest }) {
+  const [search, setSearch] = useState('')
+  const { data, isError } = useQuery({ queryKey: ROLES, queryFn: () => rest('/roles'), refetchInterval: POLL_MS })
+  // Runs once each time the page is opened.
+  useQuery({
+    queryKey: [...ROLES, 'check'],
+    queryFn: () => attempt(() => applyRoles(rest, true)).then(() => true),
+    gcTime: 0,
+    refetchOnWindowFocus: false
+  })
+
+  const wanted = search.trim().toLowerCase()
+  const shown = data?.roles.filter(role => `${role.name} ${role.access}`.toLowerCase().includes(wanted)) || []
+  let body
+
+  if (shown.length) {
+    body = jsx('ul', {
+      children: shown.map(role =>
+        jsxs(
+          'li',
+          {
+            className: 'flex flex-wrap items-baseline gap-x-4 border-b border-(--ui-stroke-secondary) px-3 py-2 text-sm',
+            children: [
+              jsx('span', { className: 'min-w-40 font-medium', children: role.name }),
+              jsx('span', { className: 'text-(--ui-text-secondary)', children: role.access })
+            ]
+          },
+          role.role
+        )
+      )
+    })
+  } else if (data) {
+    body = jsx(EmptyState, { title: 'No role matches your search' })
+  } else if (isError) {
+    body = jsx(EmptyState, { title: 'Could not load the roles', description: LOAD_HELP })
+  } else {
+    body = jsx(Loader, {})
+  }
+
+  return jsxs('div', {
+    className: 'flex h-full flex-col gap-4 overflow-auto p-6',
+    children: [
+      jsx('h1', { className: 'text-lg font-semibold', children: 'Role Hub' }),
+      jsx(SearchField, {
+        'aria-label': 'Search roles',
+        containerClassName: 'w-full max-w-sm',
+        onChange: setSearch,
+        placeholder: 'Search roles',
+        value: search,
+        variant: 'box'
+      }),
+      data && isError ? jsx(OutOfDate, {}) : null,
+      body
+    ]
+  })
+}
+
 export default {
   id: 'pm-hub',
   name: 'Pm-ai-hub',
@@ -934,6 +1051,7 @@ export default {
       await queryClient.cancelQueries({ queryKey: REQUESTS })
       await queryClient.fetchQuery({ queryKey: REQUESTS, queryFn: load, staleTime: 0 }).catch(() => undefined)
       await queryClient.invalidateQueries({ queryKey: PROJECTS })
+      await queryClient.invalidateQueries({ queryKey: ROLES, exact: true })
     }
 
     ctx.registerMany([
@@ -958,7 +1076,15 @@ export default {
         data: { codicon: 'briefcase', label: 'Company Projects', path: PROJECTS_PATH }
       },
       { id: 'page', area: ROUTES_AREA, title: 'Pm-ai-hub', data: { path: PATH }, render: () => jsx(HubPage, { rest: ctx.rest }) },
-      { id: 'nav', area: SIDEBAR_NAV_AREA, order: 41, data: { codicon: 'checklist', label: 'Pm-ai-hub', path: PATH } }
+      { id: 'nav', area: SIDEBAR_NAV_AREA, order: 42, data: { codicon: 'checklist', label: 'Pm-ai-hub', path: PATH } },
+      { id: 'roles', area: ROUTES_AREA, title: 'Role Hub', data: { path: ROLES_PATH }, render: () => jsx(RoleHub, { rest: ctx.rest }) },
+      { id: 'roles-nav', area: SIDEBAR_NAV_AREA, order: 41, data: { codicon: 'organization', label: 'Role Hub', path: ROLES_PATH } },
+      // Our entries come first among those that can move. Chats, Agents and Settings keep their place.
+      {
+        id: 'order',
+        area: SIDEBAR_NAV_PREFS_AREA,
+        data: { order: ['inbox-nav', 'projects-nav', 'roles-nav', 'nav'].map(id => `pm-hub:${id}`) }
+      }
     ])
     showCount(0)
 
@@ -968,5 +1094,6 @@ export default {
     })
     ctx.setInterval(refresh, POLL_MS)
     void refresh()
+    void applyRoles(ctx.rest, false).catch(() => undefined)
   }
 }

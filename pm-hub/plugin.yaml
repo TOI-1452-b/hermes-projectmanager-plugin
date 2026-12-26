@@ -1,5 +1,5 @@
 name: pm-hub
-version: 0.4.0
+version: 0.5.0
 description: Pm-ai-hub, project management for Hermes agents. A CEO sets up projects, Project Managers do the work, and you decide in the CEO Inbox.
 requires_hermes: ">=1.1.1"
 provides_tools:
@@ -9,10 +9,13 @@ provides_tools:
   - list_roles
   - pm_ping
   - propose_project
+  - propose_role
   - report_status
   - submit_plan
   - submit_result
   - update_brief
+  - update_role
 provides_hooks:
   - on_session_end
   - pre_llm_call
+  - pre_tool_call

@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 BRIEF = "brief.md"
+WORK = "work"
 FILE_LIMIT = 500
 SIZE_LIMIT = 10 * 1024 * 1024
 
@@ -48,6 +49,7 @@ def create_folder(home: Path, slug: str, brief: str) -> None:
     path = folder(home, slug)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.mkdir()  # Fails when it exists, so a project never takes over somebody's folder.
+    (path / WORK).mkdir()
     write_brief(home, slug, brief)
 
 
@@ -55,8 +57,11 @@ def remove_new_folder(home: Path, slug: str) -> None:
     """Undo ``create_folder``. Fails when anything but the brief is in it, instead of deleting work."""
     path = folder(home, slug)
     if path.is_dir():
-        if any(entry.name != BRIEF for entry in path.iterdir()):
+        work = path / WORK
+        if any(entry.name not in (BRIEF, WORK) for entry in path.iterdir()) or (work.is_dir() and any(work.iterdir())):
             raise OSError(f"The folder of '{slug}' already has other files in it, so it was not removed.")
+        if work.is_dir():
+            work.rmdir()
         (path / BRIEF).unlink(missing_ok=True)
         path.rmdir()
 

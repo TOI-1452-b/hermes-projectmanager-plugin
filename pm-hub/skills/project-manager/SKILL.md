@@ -15,7 +15,7 @@ description: "Playbook of a Pm-ai-hub Project Manager: plan, work, report and ha
 ## 2. Work
 
 1. After the approval, work through the plan step by step.
-2. Save files in your project folder with full paths.
+2. Save your files in `work/` in your project folder. You can write text files such as Markdown, HTML and CSV, not PDF or Word.
 3. Call `report_status` after each step, in one or two sentences: what is done, what comes next, what blocks you.
 4. If the plan has to change in scope, cost or deadline, send a new plan first.
 

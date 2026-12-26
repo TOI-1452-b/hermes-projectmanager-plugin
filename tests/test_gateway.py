@@ -41,7 +41,15 @@ def ask(tool, arguments=None):
     return "CALL tool_call " + json.dumps({"calls": [{"name": tool, "arguments": arguments or {}}]})
 
 
+def ask_all(*calls):
+    """A message that makes the stand-in model call several of Hermes' own tools at once."""
+    return "CALLS " + json.dumps([{"name": name, "arguments": arguments} for name, arguments in calls]) + " END"
+
+
 class FakeModel(BaseHTTPRequestHandler):
+    offered: list = []  # the tool names of each request
+    results: list = []  # every tool result it was sent, as (tool, text)
+
     def log_message(self, *args):
         pass
 
@@ -54,7 +62,20 @@ class FakeModel(BaseHTTPRequestHandler):
         message, finish = {"role": "assistant", "content": "Done."}, "stop"
         text = last["content"] if isinstance(last["content"], str) else json.dumps(last["content"])
         wanted = re.search(r"CALL (\w+) (\{.*\})", text)
-        if last["role"] == "user" and wanted and request.get("tools"):
+        many = re.search(r"CALLS (\[.*\]) END", text)
+        if many and wanted:  # one is the text a subagent gets from the other
+            many, wanted = (many, None) if many.start() < wanted.start() else (None, wanted)
+        self.offered.append({tool["function"]["name"] for tool in request.get("tools") or []})
+        names = {call["id"]: call["function"]["name"] for m in request["messages"] for call in m.get("tool_calls") or []}
+        self.results.extend((names.get(m["tool_call_id"]), str(m["content"]))
+                            for m in request["messages"] if m["role"] == "tool")
+        if last["role"] == "user" and many and request.get("tools"):
+            message["tool_calls"] = [
+                {"index": i, "id": f"call-{time.time_ns()}-{i}", "type": "function",
+                 "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])}}
+                for i, call in enumerate(json.loads(many[1]))]
+            finish = "tool_calls"
+        elif last["role"] == "user" and wanted and request.get("tools"):
             call = {"name": wanted[1], "arguments": wanted[2]}
             message["tool_calls"] = [{"index": 0, "id": f"call-{time.time_ns()}", "type": "function", "function": call}]
             finish = "tool_calls"

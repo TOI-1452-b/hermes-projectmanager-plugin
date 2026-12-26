@@ -17,17 +17,15 @@ from typing import Literal
 
 from hermes_sdk import Plugin, ToolCall, ToolError
 
-from .dashboard import projects, store
+from .dashboard import projects, roles, store
+from .dashboard.roles import CEO, PROJECT_MANAGER
 
 logger = logging.getLogger(__name__)
-
-CEO = "ceo"
-PROJECT_MANAGER = "project-manager"
-ROLES = {CEO: "CEO", PROJECT_MANAGER: "Project Manager"}
 
 SUBJECT_LIMIT = 160
 NAME_LIMIT = 60
 REPORT_LIMIT = 500
+ROLE_TEXT_LIMIT = 4000
 
 
 class Refused(Exception):
@@ -174,17 +172,83 @@ def submit_result(caller: Caller, summary: str) -> dict:
 
 
 def list_roles(caller: Caller) -> dict:
-    """List the Pm-ai-hub roles, the tools each one may use, and the agents that have it."""
-    agents = store.list_agents(caller.database)
+    """List the Pm-ai-hub roles, what each one may read, write and call, and the agents that have it."""
+    agents, custom = store.list_agents(caller.database), store.list_roles(caller.database)
     return {"roles": [
         {
-            "role": role,
-            "name": name,
-            "tools": [{"name": t.name, "needs_owner": t.needs_owner} for t in TOOLS if t.allows(role)],
-            "agents": [{"agent": a["agent"], "project": a["project"]} for a in agents if a["role"] == role],
+            "role": key,
+            "name": role["name"],
+            "description": role["description"],
+            "built_in": key in roles.BUILT_IN,
+            "access": roles.access_in_words(role),
+            "rules": role["rules"],
+            "tools": [{"name": t.name, "needs_owner": t.needs_owner} for t in TOOLS if t.allows(key, role)],
+            "agents": [{"agent": a["agent"], "project": a["project"]} for a in agents if a["role"] == key],
         }
-        for role, name in ROLES.items()
-    ]}
+        for key, role in [*roles.BUILT_IN.items(), *((row["role"], row) for row in custom)]
+    ], "tools_for_new_roles": [t.name for t in TOOLS if t.grantable]}
+
+
+def propose_role(caller: Caller, name: str, description: str, folder: Literal["project", "company"],
+                 access: Literal["read", "read-write"], tools: list[str], access_method: str, rules: list[str],
+                 text: str) -> dict:
+    """Propose a new role to the owner. It exists only after the owner approves it in the CEO Inbox, and it can never
+    have more access than you. Calling it again with the same name replaces a proposal that is still waiting.
+
+    name: a short name, for example "Reviewer".
+    description: one line that says what the role is for.
+    folder: "project" for the one project the agent works in, "company" for all projects.
+    access: "read", or "read-write", which works only with folder "project".
+    tools: the Pm-ai-hub tools it may call. list_roles shows which ones you can give.
+    access_method: how an agent of this role gets access to something more, in one sentence.
+    rules: what it must ask the owner before doing, and what it decides alone. One sentence each.
+    text: the role text the agent is created with."""
+    key = projects.short_name(name)
+    if roles.find(key, store.list_roles(caller.database)):
+        raise Refused(f"There is already a role '{key}'. Use update_role, or choose another name.")
+    return _propose_role(caller, key, "Add", name, description, folder, access, tools, access_method, rules, text)
+
+
+def update_role(caller: Caller, role: str, description: str, folder: Literal["project", "company"],
+                access: Literal["read", "read-write"], tools: list[str], access_method: str, rules: list[str],
+                text: str) -> dict:
+    """Propose a change to a role that was added with propose_role. Send every field, not only the changed ones. It
+    changes only after the owner approves it. The CEO and the Project Manager roles are built in and cannot be
+    changed.
+
+    role: the short name from list_roles. The other fields are the same as in propose_role."""
+    if role in roles.BUILT_IN:
+        raise Refused(f"The role '{role}' is built in and cannot be changed.")
+    found = roles.find(role, store.list_roles(caller.database))
+    if not found:
+        raise Refused(f"There is no role '{role}'. Call list_roles to see the short names.")
+    return _propose_role(caller, role, "Change", found["name"], description, folder, access, tools, access_method,
+                         rules, text)
+
+
+def _propose_role(caller: Caller, key: str, verb: str, name: str, description: str, folder: str, access: str,
+                  tools: list[str], access_method: str, rules: list[str], text: str) -> dict:
+    line = {field: " ".join(value.split()) for field, value in
+            (("name", name), ("description", description), ("access_method", access_method))}
+    rules, text = [" ".join(rule.split()) for rule in rules if rule.strip()], text.strip()
+    if not all(line.values()) or not rules or not text:
+        raise Refused("Give a name, a description, an access method, at least one rule and the role text.")
+    if len(line["name"]) > NAME_LIMIT or len(text) > ROLE_TEXT_LIMIT:
+        raise Refused(f"The name can have at most {NAME_LIMIT} characters and the text at most {ROLE_TEXT_LIMIT}.")
+    if folder == "company" and access != "read":
+        raise Refused("No role can have more access than you, and you cannot change project files. Use access 'read', or "
+                      "folder 'project'.")
+    grantable = [entry.name for entry in TOOLS if entry.grantable]
+    if missing := sorted(set(tools) - set(grantable)):
+        raise Refused(f"You cannot give a role {', '.join(missing)}. You can give: {', '.join(grantable)}.")
+    data = {**line, "folder": folder, "access": access, "tools": sorted({*tools, "ask_owner"}), "rules": rules,
+            "text": text}
+    body = "\n\n".join((
+        line["description"], f"Access: {roles.access_in_words(data)}. No shell and no code.",
+        f"More access: {line['access_method']}", f"Tools: {', '.join(data['tools'])}",
+        "Rules:\n" + "\n".join(f"- {rule}" for rule in rules), f"Role text:\n{text}"))
+    return _send_to_owner(caller, "approval", "normal", f'{verb} the role "{line["name"]}"?', body, "role",
+                          {"role": key, "data": data})
 
 
 def ask_owner(caller: Caller, kind: Literal["approval", "information"], subject: str, body: str,
@@ -236,19 +300,23 @@ class Entry:
     roles: frozenset[str] | None  # None: any agent that has the plugin, with or without a role
     needs_owner: bool = False
     changes: bool = False  # refused for an archived project
+    grantable: bool = False  # the CEO can propose a role that has it
 
     @property
     def name(self) -> str:
         return self.handler.__name__
 
-    def allows(self, role: str | None) -> bool:
-        return self.roles is None or role in self.roles
+    def allows(self, key: str | None, role: dict | None = None) -> bool:
+        """``role`` is needed for one that is not built in: it carries its own list of tools."""
+        return self.roles is None or key in self.roles or (
+            self.grantable and key not in roles.BUILT_IN and self.name in (role or {}).get("tools", ()))
 
 
 TOOLS = (
     Entry(pm_ping, "Leave a ping on the Pm-ai-hub page", roles=None),
-    Entry(list_projects, "List the Pm-ai-hub projects you may see", roles=frozenset({CEO, PROJECT_MANAGER})),
-    Entry(get_project, "Read one Pm-ai-hub project", roles=frozenset({CEO, PROJECT_MANAGER})),
+    Entry(list_projects, "List the Pm-ai-hub projects you may see", roles=frozenset({CEO, PROJECT_MANAGER}),
+          grantable=True),
+    Entry(get_project, "Read one Pm-ai-hub project", roles=frozenset({CEO, PROJECT_MANAGER}), grantable=True),
     Entry(propose_project, "Propose a new project to the owner", roles=frozenset({CEO}), needs_owner=True, changes=True),
     Entry(update_brief, "Replace the brief of a project", roles=frozenset({CEO}), changes=True),
     Entry(submit_plan, "Send the plan for your project to the owner", roles=frozenset({PROJECT_MANAGER}),
@@ -257,8 +325,10 @@ TOOLS = (
     Entry(submit_result, "Hand in the finished work of your project", roles=frozenset({PROJECT_MANAGER}),
           needs_owner=True, changes=True),
     Entry(ask_owner, "Ask the owner for an approval or an answer, before doing what you may not decide alone",
-          roles=frozenset({CEO, PROJECT_MANAGER}), changes=True),
-    Entry(list_roles, "List the Pm-ai-hub roles and their tools", roles=frozenset({CEO})),
+          roles=frozenset({CEO, PROJECT_MANAGER}), changes=True, grantable=True),
+    Entry(list_roles, "List the Pm-ai-hub roles and what each may do", roles=frozenset({CEO})),
+    Entry(propose_role, "Propose a new role to the owner", roles=frozenset({CEO}), needs_owner=True),
+    Entry(update_role, "Propose a change to a role", roles=frozenset({CEO}), needs_owner=True),
 )
 
 
@@ -304,12 +374,14 @@ def _guarded(entry: Entry) -> Callable[..., object]:
 
 
 def _check(entry: Entry, caller: Caller, arguments: dict) -> None:
-    if not entry.allows(caller.role):
+    custom = store.list_roles(caller.database)
+    mine = roles.find(caller.role, custom) if caller.role else None
+    if not entry.allows(caller.role, mine):
         if caller.role is None:
             raise Refused(f"{entry.name} is only for agents with a role in Pm-ai-hub, and you have none. "
                           "Do not try again. Tell the user that the owner has to give you a role first.")
-        allowed = " or ".join(name for role, name in ROLES.items() if entry.allows(role))
-        raise Refused(f"{entry.name} is only for the {allowed}. You are the {ROLES.get(caller.role, caller.role)}. "
+        allowed = " or ".join(role["name"] for key, role in roles.BUILT_IN.items() if entry.allows(key))
+        raise Refused(f"{entry.name} is only for the {allowed}. You are the {mine['name'] if mine else caller.role}. "
                       "Do not try again. Continue with the tools of your role.")
     # Every tool that takes a project is held to the caller's scope here, not in its handler. The
     # answer is the same whether the other project exists or not.

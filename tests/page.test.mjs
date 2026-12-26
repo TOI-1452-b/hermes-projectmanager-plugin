@@ -8,7 +8,7 @@ const source = await readFile(new URL('../pm-hub/desktop/plugin.js', import.meta
 const sdk = `
 export const Badge = 'Badge', Button = 'Button', ConfirmDialog = 'ConfirmDialog', RowButton = 'RowButton'
 export const Dialog = 'Dialog', DialogContent = 'DialogContent', DialogHeader = 'DialogHeader', DialogTitle = 'DialogTitle'
-export const Textarea = 'Textarea'
+export const Textarea = 'Textarea', SearchField = 'SearchField'
 export const DropdownMenu = 'DropdownMenu', DropdownMenuContent = 'DropdownMenuContent'
 export const DropdownMenuItem = 'DropdownMenuItem', DropdownMenuTrigger = 'DropdownMenuTrigger'
 export const SegmentedControl = 'SegmentedControl', Select = 'Select', SelectContent = 'SelectContent'
@@ -21,8 +21,8 @@ export const queryClient = { invalidateQueries: query => globalThis.invalidated.
   // Like the real one: a second fetch joins the running one, unless that was cancelled.
   cancelQueries: async () => { globalThis.running = undefined },
   fetchQuery: query => (globalThis.running ??= query.queryFn().finally(() => (globalThis.running = undefined))) }
-export const ROUTES_AREA = 'routes', SIDEBAR_NAV_AREA = 'sidebar.nav'
-export const useQuery = options => { globalThis.query = options; return globalThis.answer }
+export const ROUTES_AREA = 'routes', SIDEBAR_NAV_AREA = 'sidebar.nav', SIDEBAR_NAV_PREFS_AREA = 'prefs'
+export const useQuery = options => { globalThis.query = options; (globalThis.queries ??= []).push(options); return globalThis.answer }
 `
 const runtime = `
 const node = (type, props, key) => typeof type === 'function' ? type(props) : { type, props, key }
@@ -156,7 +156,8 @@ test('the sidebar shows how many requests need the owner, and follows an event',
 
 test('a change during a running refresh is not missed, and the older answer does not win', async () => {
   const replies = []
-  const { listeners, shown } = load({ rest: () => new Promise(done => replies.push(done)) })
+  const rest = async path => (path === '/requests' ? new Promise(done => replies.push(done)) : { agents: [] })
+  const { listeners, shown } = load({ rest })
   await settled()
   void listeners['plugin.pm-hub.requests.changed']({})
   await settled()
@@ -277,7 +278,7 @@ function setupWorld({ fail, setup } = {}) {
       return steps.push('failed')
     }
     if (name === 'notifyError' || name === 'notify') return steps.push(name)
-    const answer = step(name === 'request' ? method : name, method === 'session.create' ? { stored_session_id: 's9' } : {})
+    const answer = step(name === 'request' ? method : name, { code: 0, output: '', ...(method === 'session.create' && { stored_session_id: 's9' }) })
     if (method === 'profiles.create') exists = true
     return answer
   }
@@ -295,12 +296,12 @@ test('approving a proposal creates the agent, saves last, then sends the answer 
   const world = setupWorld()
   await press(world, 'Approve')
   assert.deepEqual(world.steps.filter(step => step !== 'notify'), [
-    'begin', 'profiles.create', 'files', 'profiles.configure', 'plugins.manage', 'finish',
+    'begin', 'profiles.create', 'files', 'profiles.configure', 'cli.exec', 'cli.exec', 'plugins.manage', 'finish',
     'prompt.submit', 'session.create', 'chat false', 'prompt.submit', 'chat true'
   ])
 })
 
-for (const fail of ['profiles.create', 'files', 'plugins.manage', 'finish']) {
+for (const fail of ['profiles.create', 'files', 'cli.exec', 'plugins.manage', 'finish']) {
   test(`a setup that fails at "${fail}" is undone and reported`, async () => {
     const world = setupWorld({ fail })
     await press(world, 'Approve')
@@ -376,6 +377,67 @@ test('an agent that never started can be started', async () => {
   assert.deepEqual(called.filter(([name]) => name !== '/agents/pm-x/chat').map(([name, method]) => (name === 'request' ? method : name)),
     ['session.create', 'prompt.submit', 'openSession'])
 })
+
+// --- roles ---
+
+const roles = [
+  { role: 'ceo', name: 'CEO', access: 'Reads all projects' },
+  { role: 'project-manager', name: 'Project Manager', access: 'Reads and writes its own project' }
+]
+const holder = changes => ({
+  agent: 'pm-x', role: 'Project Manager', soul: 'S', folder: '/x', toolsets_off: ['terminal', 'code_execution'],
+  version: 'v2', up_to_date: true, ...changes
+})
+
+test('the Role Hub lists the roles with their access and filters them', () => {
+  const { shown } = load()
+  const draw = () => {
+    globalThis.slot = 0
+    globalThis.answer = { data: { roles, agents: [] } }
+    return shown.get('roles').render()
+  }
+  const lines = () => all(draw(), node => node.type === 'li').map(line => JSON.stringify(line))
+  assert.equal(lines().length, 2)
+  assert.match(lines()[0], /CEO.*Reads all projects/)
+  all(draw(), node => node.type === 'SearchField')[0].props.onChange('manager')
+  assert.equal(lines().length, 1)
+  assert.match(lines()[0], /Project Manager/)
+})
+
+test('our entries come first in the sidebar', () => {
+  const { shown } = load()
+  assert.deepEqual(shown.get('order').data.order, ['pm-hub:inbox-nav', 'pm-hub:projects-nav', 'pm-hub:roles-nav', 'pm-hub:nav'])
+  for (const id of shown.get('order').data.order) assert.ok(shown.has(id.replace('pm-hub:', '')), id)
+})
+
+for (const [name, agent, setting, soul, applied] of [
+  ['an agent with an old role gets the current one', holder({ up_to_date: false }), '["terminal","code_execution"]', 'S', true],
+  ['a tool that was switched on again is switched off', holder(), '["terminal"]', 'S', true],
+  ['a role text that was edited is put back', holder(), '["terminal","code_execution"]', 'My own', true],
+  ['an agent that fits its role is left alone', holder(), '["terminal","code_execution"]', 'S', false]
+]) {
+  test(name, async () => {
+    const saved = []
+    const rest = async (path, options) => (options && saved.push([path, options.body]), { requests: [], roles, agents: [agent] })
+    const call = (kind, method, params) =>
+      method === 'profiles.describe' ? { soul } : { code: 0, output: params?.argv?.includes('get') ? setting : '' }
+    const { called, shown } = load({ rest, call })
+    await settled()
+    called.length = saved.length = 0
+    globalThis.queries = []
+    globalThis.slot = 0
+    globalThis.answer = { data: { roles, agents: [agent] } }
+    shown.get('roles').render()
+    await globalThis.queries.find(query => query.queryKey.includes('check')).queryFn()
+    const set = called.filter(([, method, params]) => method === 'cli.exec' && params.argv.includes('set')).map(call => call[2].argv)
+    assert.deepEqual(set, applied ? [
+      ['-p', 'pm-x', 'config', 'set', 'agent.disabled_toolsets', '["terminal","code_execution"]'],
+      ['-p', 'pm-x', 'config', 'set', 'terminal.cwd', '/x']
+    ] : [])
+    assert.deepEqual(saved, applied ? [['/agents/pm-x/role', { version: 'v2' }]] : [])
+    assert.equal(called.filter(([kind]) => kind === 'notify').length, applied ? 1 : 0)
+  })
+}
 
 test('colours come from the theme', () => {
   assert.doesNotMatch(source, /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i)

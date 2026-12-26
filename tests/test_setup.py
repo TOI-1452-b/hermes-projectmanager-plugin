@@ -30,6 +30,9 @@ class SetupTest(g.Gateway):
         return setup
 
     def finish(self, setup):
+        for key, value in (("agent.disabled_toolsets", json.dumps(setup["toolsets_off"])), ("terminal.cwd", setup["folder"])):
+            done = self.page.call("cli.exec", {"argv": ["-p", setup["agent"], "config", "set", key, value]})
+            self.assertEqual(done["code"], 0, done)
         toggled = self.page.call("plugins.manage", {
             "action": "toggle", "name": "pm-hub", "enable": True, "profile": setup["agent"]})
         self.assertTrue(toggled["ok"])
@@ -97,6 +100,11 @@ class SetupTest(g.Gateway):
         soul = (HOME / "profiles" / "pm-test-project" / "SOUL.md").read_text()
         self.assertIn(str(folder), soul)
         self.assertNotIn("{", soul)
+
+        # The agent has exactly what its role says, so the Role Hub has nothing to put back.
+        for agent in self.get(f"{API}/roles")[1]["agents"]:
+            self.assertTrue(agent["up_to_date"], agent["agent"])
+            self.assertEqual(self.page.call("profiles.describe", {"name": agent["agent"]})["soul"].strip(), agent["soul"].strip())
 
         # The new agent has our tools at once, and works in its folder.
         manager = self.start(done["start"], ask("submit_plan", {"plan": "1. Write."}))

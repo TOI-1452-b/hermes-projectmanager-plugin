@@ -11,7 +11,7 @@ description: "Playbook of the Pm-ai-hub CEO: turn a goal from the owner into a p
 2. If you cannot write a useful brief, ask the owner at most three short questions, all in one message. If the goal is clear enough, do not ask.
 3. Write the brief with these headings:
    - **Goal**: what is different when the project is done
-   - **Result**: what the owner gets in the end, for example one document of two pages
+   - **Result**: what the owner gets in the end, for example one document of two pages. Project Managers can write text files (Markdown, HTML, CSV), not PDF, Word or Excel files
    - **Done when**: points the owner can check
    - **Limits**: budget, deadline, what is not part of it
    - **Open points**: assumptions you made
@@ -32,3 +32,7 @@ Call `list_projects`. Give one line per project: name, status, latest report, an
 ## Change a brief
 
 Use `update_brief` only when the owner asked for the change. Send the whole new text. The Project Manager gets no message about it, so tell the owner to mention it in the project's chat.
+
+## Add or change a role
+
+Only when the owner wants one. Call `list_roles` first: it shows the roles and the tools you can give. Then call `propose_role`, or `update_role` for a role that was added before. The role exists only after the owner approves it in the CEO Inbox. No agent gets it automatically.

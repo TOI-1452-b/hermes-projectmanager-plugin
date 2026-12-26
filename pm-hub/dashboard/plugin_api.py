@@ -22,6 +22,7 @@ def _load(name: str):
 
 store = _load("store")
 projects = _load("projects")
+roles = _load("roles")
 
 # An answer waits while the agent is still busy, and gets lost if the page closes before sending it.
 # After this long the page offers to send it again. A second copy never runs twice.
@@ -29,8 +30,6 @@ _LATE_MS = 30_000
 # Creating an agent takes about a minute, and the page gives up on each of its two slow steps after three.
 # A setup older than this was interrupted.
 _SETUP_LATE_MS = 400_000
-
-_ROLES = Path(__file__).parent.parent / "roles"
 
 
 class Answer(BaseModel):
@@ -46,16 +45,13 @@ class Setup(BaseModel):
     request: int | None = None  # the approved proposal, or None to create the CEO
 
 
+class RoleVersion(BaseModel):
+    version: str
+
+
 class Chat(BaseModel):
     session_id: str
     started: bool
-
-
-def _soul(role: str, **facts: str) -> str:
-    text = (_ROLES / f"{role}.md").read_text(encoding="utf-8")
-    for name, value in facts.items():
-        text = text.replace(f"{{{name}}}", value)
-    return text
 
 
 def _first_message(home: Path, agent: dict, project: dict | None = None) -> dict | None:
@@ -63,7 +59,7 @@ def _first_message(home: Path, agent: dict, project: dict | None = None) -> dict
     if agent["started_at"] is not None:
         return None
     if project is None:
-        about = {"title": "CEO", "message": "Please introduce yourself."}
+        about = {"title": "CEO", "cwd": str(roles.company(home)), "message": "Please introduce yourself."}
     else:
         about = {"title": project["name"], "cwd": str(projects.folder(home, project["project"])),
                  "message": "The owner approved your project. Read the brief and send your plan with submit_plan."}
@@ -177,6 +173,31 @@ class Backend:
             announce("projects.changed")
             return {"ok": True}
 
+        @router.get("/roles")
+        def role_list() -> dict:
+            """The roles, and for each agent what its role says it must have. The page compares and re-applies."""
+            path = database()
+            custom, names = store.list_roles(path), {row["project"]: row["name"] for row in store.list_projects(path)}
+            agents = []
+            for row in store.list_agents(path):
+                role = roles.find(row["role"], custom)
+                if role is None:
+                    continue
+                folder = projects.folder(home(), row["project"]) if row["project"] else roles.company(home())
+                soul = roles.text(row["role"], role, folder, names.get(row["project"], ""))
+                agents.append({"agent": row["agent"], "role": role["name"], "soul": soul, "folder": str(folder),
+                               "toolsets_off": roles.TOOLSETS_OFF, "version": roles.version(soul),
+                               "up_to_date": row["role_version"] == roles.version(soul)})
+            return {"agents": agents, "roles": [
+                {"role": key, "name": role["name"], "description": role["description"],
+                 "access": roles.access_in_words(role)}
+                for key, role in [*roles.BUILT_IN.items(), *((row["role"], row) for row in custom)]]}
+
+        @router.post("/agents/{agent}/role")
+        def role_applied(agent: str, body: RoleVersion) -> dict:
+            store.set_role_version(database(), agent, body.version)
+            return {"ok": True}
+
         @router.post("/agents/{agent}/chat")
         def chat(agent: str, body: Chat) -> dict:
             if store.set_agent_chat(database(), agent, body.session_id, body.started) is None:
@@ -201,7 +222,7 @@ class Backend:
                 if any(row["role"] == "ceo" for row in store.list_agents(path)):
                     raise HTTPException(409, "There is already a CEO.")
                 agent = projects.free_name("ceo", agent_taken)
-                title, soul, description = "CEO", _soul("ceo"), "CEO: turns your goals into projects and keeps them on track."
+                title, soul, description = "CEO", roles.text("ceo", roles.BUILT_IN["ceo"], roles.company(home())), "CEO: turns your goals into projects and keeps them on track."
             else:
                 proposal = store.find_proposal(path, body.request)
                 if proposal is None:
@@ -211,7 +232,8 @@ class Backend:
                                           name in known or projects.folder(home(), name).exists())
                 agent = projects.free_name(f"pm-{slug}", agent_taken)
                 title = f"PM {proposal['name']}"
-                soul = _soul("project-manager", project=proposal["name"], folder=str(projects.folder(home(), slug)))
+                soul = roles.text("project-manager", roles.BUILT_IN["project-manager"], projects.folder(home(), slug),
+                                  proposal["name"])
                 description = f"Project Manager of {proposal['name']}"
             try:
                 setup = store.begin_setup(path, body.request, slug, agent, soul)
@@ -219,7 +241,8 @@ class Backend:
                 raise HTTPException(409, "This is already being set up.") from error
             announce("requests.changed")
             return {"id": setup["id"], "agent": agent, "title": title, "soul": soul,
-                    "description": description}
+                    "description": description, "toolsets_off": roles.TOOLSETS_OFF,
+                    "folder": str(projects.folder(home(), slug) if slug else roles.company(home()))}
 
         @router.post("/setups/{setup}/files")
         def files(setup: int) -> dict:
@@ -228,6 +251,7 @@ class Backend:
                 raise HTTPException(409, f"Hermes did not create the agent '{row['agent']}' as asked.")
             try:
                 projects.link_plugin(home(), row["agent"])
+                (roles.company(home()) / "projects").mkdir(parents=True, exist_ok=True)
                 if row["request"] is not None:
                     proposal = store.find_proposal(database(), row["request"])
                     if proposal is None:
@@ -246,6 +270,7 @@ class Backend:
                 approved = store.finish_setup(database(), setup)
             except (LookupError, sqlite3.IntegrityError) as error:
                 raise HTTPException(409, str(error)) from error
+            store.set_role_version(database(), row["agent"], roles.version(row["soul"]))
             announce("requests.changed")
             announce("projects.changed")
             return {"request": approved and _for_page(approved),

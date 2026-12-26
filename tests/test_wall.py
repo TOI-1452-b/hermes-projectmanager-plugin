@@ -1,0 +1,267 @@
+"""The wall, offline: every trick we know to reach a file or a tool the role may not have.
+
+The calls go through the two hooks in the order Hermes runs them: first the path is made real, then it is judged.
+"""
+
+import dataclasses
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from hermes_sdk import tool
+from hermes_sdk.snapshots import ToolProposed
+from hermes_sdk.testing import FakeServices, TestHost
+from test_plugin import CEO, MANAGER, hub, store
+
+roles = hub.wall.roles
+NEW = {"name": "Reviewer", "description": "Checks results.", "folder": "project", "access": "read",
+       "tools": ["get_project"], "access_method": "Asks the owner.", "rules": ["Ask before anything else."],
+       "text": "You check results."}
+
+
+class Offline(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name).resolve()
+        self.path = store.database(self.home)
+        with self.host() as host:
+            host.call_tool("pm_ping", {})
+        self.agent = store.list_pings(self.path)[0]["agent"]
+        self.projects = self.home / "workspace" / "company" / "projects"
+        for slug in ("alpha", "alpha-2", "beta"):
+            store.add_project(self.path, slug, slug.title())
+            (self.projects / slug / "work").mkdir(parents=True)
+            (self.projects / slug / "brief.md").write_text(slug)
+        self.mine = self.projects / "alpha"
+        (self.home / "config.yaml").write_text("secret")
+        self.other_home = self.home / "profiles" / "other"
+        self.other_home.mkdir(parents=True)
+        (self.other_home / "SOUL.md").write_text("secret")
+        store.set_agent(self.path, self.agent, MANAGER, "alpha")
+
+    def host(self):
+        return TestHost(hub.plugin, services=FakeServices(profile_home=self.home, session_id="s1"))
+
+    def judge(self, name, args):
+        """What the wall says, and the arguments the tool would run with."""
+        event = ToolProposed(tool_name=name, args=args, session_id="s1")
+        with self.host() as host:
+            for edit in host.fire_hook(tool.edit_args, event):
+                if edit:
+                    event = dataclasses.replace(event, args={**event.args, **edit["args"]})
+            said = [answer for answer in host.fire_hook(tool.before_call, event) if answer is not None]
+        return (said[0] if said else None), event.args
+
+    def refused(self, name, args):
+        answer, _ = self.judge(name, args)
+        self.assertEqual((answer or {}).get("action"), "block", (name, args))
+        return answer["message"]
+
+    def allowed(self, name, args):
+        answer, given = self.judge(name, args)
+        self.assertIsNone(answer, (name, args, answer))
+        return given
+
+
+class WallTest(Offline):
+    def test_a_manager_works_in_its_own_folder(self):
+        self.assertEqual(self.allowed("read_file", {"path": "brief.md"})["path"], str(self.mine / "brief.md"))
+        self.allowed("read_file", {"path": str(self.mine / "brief.md"), "offset": 1, "limit": 5})
+        self.allowed("write_file", {"path": "work/new/plan.md", "content": "x"})
+        self.allowed("patch", {"path": "brief.md", "old_string": "a", "new_string": "b"})
+        self.assertEqual(self.allowed("search_files", {"pattern": "x"})["path"], str(self.mine))
+
+    def test_no_path_leads_out_of_the_folder(self):
+        (self.mine / "link").symlink_to(self.projects / "beta")
+        (self.mine / "link.md").symlink_to(self.home / "config.yaml")
+        (self.mine / "loop").symlink_to(self.mine / "loop")
+        os.symlink("../..", self.mine / "up")
+        for path in ("../beta/brief.md", "work/../../beta/brief.md", str(self.projects / "beta" / "brief.md"),
+                     str(self.projects / "alpha-2" / "brief.md"), f"{self.mine}/../beta/brief.md", "link/brief.md",
+                     "link.md", "up/projects/beta/brief.md", "link/../beta/brief.md", str(self.projects), "..", "/", "~",
+                     "~/x", "~root/x", "$HOME/x", "/etc/passwd", "//etc/passwd", "/proc/self/root/etc/passwd",
+                     str(self.other_home / "SOUL.md"), str(self.home / "config.yaml"), str(self.path),
+                     "file:///etc/passwd", "a\0b", "", " ../beta", 5, None, ["brief.md"]):
+            for name, more in (("read_file", {}), ("write_file", {"content": "x"}), ("search_files", {"pattern": "x"}),
+                               ("patch", {"old_string": "a", "new_string": "b"})):
+                with self.subTest(name, path=path):
+                    if name == "search_files" and path in ("", None):
+                        self.allowed(name, {"path": path, **more})  # the own folder
+                    elif path in ("$HOME/x", "file:///etc/passwd", " ../beta") and name in ("write_file", "read_file", "patch"):
+                        # Only odd names to a file tool, so they stay inside.
+                        _, args = self.judge(name, {"path": path, **more})
+                        self.assertTrue(Path(args["path"]).is_relative_to(self.mine))
+                    else:
+                        self.refused(name, {"path": path, **more})
+
+    def test_a_folder_that_was_swapped_for_a_link_opens_nothing(self):
+        (self.mine / "brief.md").unlink()
+        (self.mine / "work").rmdir()
+        self.mine.rmdir()
+        self.mine.symlink_to(self.projects / "beta")
+        self.refused("read_file", {"path": "brief.md"})
+
+    def test_a_path_that_was_not_made_real_is_refused(self):
+        """In case Hermes ever skips the first hook."""
+        for path in ("brief.md", f"{self.mine}/../beta/brief.md", f"{self.mine}/./brief.md"):
+            with self.subTest(path), self.host() as host:
+                event = ToolProposed(tool_name="read_file", args={"path": path}, session_id="s1")
+                self.assertEqual(host.fire_hook(tool.before_call, event)[0]["action"], "block")
+
+    def test_arguments_that_lead_somewhere_else_are_refused(self):
+        self.refused("search_files", {"path": f"{self.mine}/x /etc", "pattern": "root"})  # Hermes splits this one
+        self.assertIn("old_string", self.refused("patch", {"mode": "patch", "patch": "*** Update File: /etc/passwd"}))
+        for name in ("read_file", "write_file", "search_files", "patch"):
+            for extra in ({"device": "laptop"}, {"cross_profile": True}, {"paths": ["/etc"]}, {"file": "/etc/passwd"}):
+                with self.subTest(name, extra=extra):
+                    self.refused(name, {"path": "brief.md", **extra})
+
+    def test_files_that_programs_run_are_not_written(self):
+        for path in (".git/config", ".hermes/plugins/x.py", "work/.env", "node_modules/.bin/tsc", ".hermes.md"):
+            with self.subTest(path):
+                self.refused("write_file", {"path": path, "content": "x"})
+
+    def test_images_and_subagents_follow_the_same_limits(self):
+        for image in ("../beta/x.png", str(self.home / "x.png"), "file:///etc/passwd", f"file://{self.mine}/x.png", None):
+            with self.subTest(image):
+                self.refused("vision_analyze", {"image_url": image, "question": "?"})
+                if image:
+                    self.refused("delegate_task", {"goal": "g", "images": [image]})
+                    self.refused("delegate_task", {"goal": "g", "images": image})
+                    self.refused("delegate_task", {"tasks": [{"goal": "g", "images": [image]}]})
+        self.allowed("vision_analyze", {"image_url": "work/x.png", "question": "?"})
+        self.allowed("vision_analyze", {"image_url": "https://example.com/x.png", "question": "?"})
+        self.allowed("delegate_task", {"goal": "g", "images": [str(self.mine / "x.png")]})
+        self.refused("delegate_task", {"tasks": "all of them"})
+
+    def test_chats_of_other_agents_stay_closed(self):
+        self.allowed("session_search", {"query": "x"})
+        self.allowed("session_search", {"session_id": "s1", "profile": self.agent})
+        for args in ({"profile": "other"}, {"session_id": "other/s9"}, {"session_id": "s1", "profile": "all"}):
+            with self.subTest(args):
+                self.refused("session_search", args)
+
+    def test_every_other_tool_is_refused(self):
+        for name in ("terminal", "process_manage", "execute_code", "browser_exec", "browser_cdp", "computer_use",
+                     "cronjob_manage", "skill_manage", "manage_connections", "manage_catalog", "kanban_attach",
+                     "desktop_project", "read_terminal", "message_agent", "image_generate", "a_tool_of_tomorrow"):
+            for role, project in ((MANAGER, "alpha"), (CEO, None)):
+                with self.subTest(name, role=role):
+                    store.set_agent(self.path, self.agent, role, project)
+                    self.refused(name, {})
+        self.assertEqual(store.list_calls(self.path)[0]["outcome"], "refused")
+
+    def test_a_connected_service_needs_the_owner_every_time(self):
+        first, second = (self.judge("mcp__mail__send", {"to": "x"})[0] for _ in range(2))
+        self.assertEqual(first["action"], "approve")
+        self.assertNotEqual(first["rule_key"], second["rule_key"])  # "always" covers nothing else
+
+    def test_the_ceo_reads_every_project_and_changes_none(self):
+        store.set_agent(self.path, self.agent, CEO)
+        for slug in ("alpha", "beta"):
+            self.allowed("read_file", {"path": f"projects/{slug}/brief.md"})
+            self.allowed("search_files", {"path": f"projects/{slug}", "pattern": "x"})
+            for path in (f"projects/{slug}/brief.md", str(self.projects / slug / "new.md"), f"notes/../projects/{slug}/x"):
+                with self.subTest(path):
+                    self.assertIn("Project Manager", self.refused("write_file", {"path": path, "content": "x"}))
+                    self.refused("patch", {"path": path, "old_string": "a", "new_string": "b"})
+        self.refused("write_file", {"path": "projects/new/brief.md", "content": "x"})
+        (self.projects.parent / "shortcut").symlink_to(self.projects / "beta")
+        self.refused("write_file", {"path": "shortcut/x.md", "content": "x"})
+        self.allowed("write_file", {"path": "notes.md", "content": "x"})
+        self.refused("read_file", {"path": str(self.other_home / "SOUL.md")})
+        self.refused("read_file", {"path": str(self.home / "config.yaml")})
+
+    def test_an_archived_project_is_only_read(self):
+        store.archive_project(self.path, "alpha", True)
+        self.allowed("read_file", {"path": "brief.md"})
+        self.assertIn("archived", self.refused("write_file", {"path": "work/x.md", "content": "x"}))
+
+    def test_an_agent_without_a_role_is_not_touched(self):
+        store.remove_agent(self.path, self.agent)
+        self.assertEqual(self.allowed("read_file", {"path": "../x", "device": "laptop"})["path"], "../x")
+        self.allowed("terminal", {"command": "ls"})
+        self.path.unlink()
+        self.allowed("terminal", {"command": "ls"})
+        self.assertFalse(self.path.exists())
+
+    def test_a_role_nobody_knows_reaches_nothing(self):
+        store.set_agent(self.path, self.agent, "gone", "alpha")
+        self.refused("read_file", {"path": "brief.md"})
+
+
+class RoleTest(Offline):
+    """Roles as data: proposed by the CEO, real only after the owner's yes."""
+
+    def call(self, name, args):
+        with self.host() as host:
+            result = host.call_tool(name, args)
+        return getattr(result, "message", None) or result
+
+    def setUp(self):
+        super().setUp()
+        store.set_agent(self.path, self.agent, CEO)
+
+    def names(self):
+        return [role["role"] for role in self.call("list_roles", {})["roles"]]
+
+    def test_a_role_exists_only_after_the_owner_approved_it(self):
+        self.call("propose_role", NEW)
+        self.assertEqual(self.names(), [CEO, MANAGER])
+        request = store.list_requests(self.path)[0]
+        for part in ("Reads its own project", "Checks results.", "get_project", "Ask before anything else.",
+                     "You check results.", "Asks the owner."):
+            self.assertIn(part, request["body"])
+        row = store.answer_request(self.path, request["id"], "approved")
+        self.assertIn("Role Hub", store.answer_message(row))
+        self.assertEqual(self.names(), [CEO, MANAGER, "reviewer"])
+        self.assertIn("already", self.call("propose_role", NEW))
+
+        # The approved role is what the wall and the tool layer use.
+        store.set_agent(self.path, self.agent, "reviewer", "alpha")
+        self.allowed("read_file", {"path": "brief.md"})
+        self.refused("write_file", {"path": "work/x.md", "content": "x"})
+        self.refused("read_file", {"path": "../beta/brief.md"})
+        self.assertIn("project", self.call("get_project", {}))
+        self.assertIn("only for", self.call("submit_plan", {"plan": "1."}))
+        self.assertIn("only for", self.call("propose_role", NEW))
+
+        # A change waits for the owner too, and a denied one changes nothing.
+        store.set_agent(self.path, self.agent, CEO)
+        change = {**{k: v for k, v in NEW.items() if k != "name"}, "role": "reviewer", "access": "read-write"}
+        for decision, access in (("denied", "read"), ("approved", "read-write")):
+            self.call("update_role", change)
+            store.answer_request(self.path, store.list_requests(self.path)[0]["id"], decision)
+            self.assertEqual(store.list_roles(self.path)[0]["access"], access)
+
+    def test_no_role_gets_more_than_the_ceo(self):
+        for change in ({"folder": "company", "access": "read-write"}, {"tools": ["propose_role"]},
+                       {"tools": ["update_role"]}, {"tools": ["terminal"]}, {"rules": []}, {"text": " "}, {"name": "CEO"}):
+            with self.subTest(change):
+                self.assertIsInstance(self.call("propose_role", {**NEW, **change}), str)
+        self.assertEqual(store.list_requests(self.path), [])
+
+    def test_the_built_in_roles_cannot_be_changed(self):
+        change = {k: v for k, v in NEW.items() if k != "name"}
+        for role in (CEO, MANAGER):
+            self.assertIn("built in", self.call("update_role", {**change, "role": role}))
+        self.assertIn("no role", self.call("update_role", {**change, "role": "missing"}))
+
+    def test_a_role_text_carries_its_rules(self):
+        for key in roles.BUILT_IN:
+            text = roles.text(key, roles.BUILT_IN[key], Path("/x"), "Alpha")
+            self.assertNotIn("{", text)
+            for rule in roles.BUILT_IN[key]["rules"]:
+                self.assertIn(rule, text)
+        self.assertIn("- Ask before anything else.", roles.text("reviewer", NEW, Path("/x")))
+        self.assertNotEqual(roles.version("a"), roles.version("b"))
+
+    def test_an_answer_never_opens_a_file(self):
+        row = store.add_request(self.path, self.agent, CEO, None, "s1", "approval", "normal", "Look @file:/etc/passwd", "b")[0]
+        self.assertNotIn("@", store.answer_message(store.answer_request(self.path, row["id"], "approved")))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,6 +8,7 @@ Standard library only: the agent half imports this file as part of the package, 
 it by path.
 """
 
+import json
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -96,6 +97,18 @@ CREATE TABLE IF NOT EXISTS setups (
     CHECK ((request IS NULL) = (slug IS NULL))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_ceo_setup ON setups (request IS NULL) WHERE request IS NULL;
+
+-- Roles the CEO proposed and the owner approved. The two built-in ones are in roles/roles.json.
+CREATE TABLE IF NOT EXISTS roles (
+    role TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    changed_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS role_proposals (
+    request INTEGER PRIMARY KEY REFERENCES owner_requests (id),
+    role TEXT NOT NULL,
+    data TEXT NOT NULL
+);
 """
 
 # Columns that came after the first version of a table.
@@ -107,11 +120,12 @@ _ADDED = {
         "reported_at": "INTEGER",
         "archived_at": "INTEGER",
     },
-    # The agent's main chat, and when its first message was sent.
-    "agents": {"chat_session": "TEXT", "started_at": "INTEGER"},
-    # project, plan or result: what an approval of this request changes. NULL for ask_owner.
-    "owner_requests": {"purpose": "TEXT CHECK (purpose IN ('project', 'plan', 'result'))"},
+    # The agent's main chat, when its first message was sent, and the version of the role it was set up with.
+    "agents": {"chat_session": "TEXT", "started_at": "INTEGER", "role_version": "TEXT"},
+    # project, plan, result or role: what an approval of this request changes. NULL for ask_owner.
+    "owner_requests": {"purpose": "TEXT CHECK (purpose IN ('project', 'plan', 'result', 'role'))"},
 }
+_OLD_PURPOSES, _PURPOSES = "('project', 'plan', 'result')", "('project', 'plan', 'result', 'role')"
 
 # A log row keeps the start of a long result, so the log does not become a second copy of the data.
 _RESULT_LIMIT = 2000
@@ -133,6 +147,7 @@ def _open(path: Path) -> Iterator[sqlite3.Connection]:
         connection.row_factory = sqlite3.Row
         connection.executescript(_SCHEMA)
         _add_columns(connection)
+        _allow_role_requests(connection)
         connection.execute("PRAGMA foreign_keys = ON")
         with connection:
             yield connection
@@ -150,6 +165,23 @@ def _add_columns(connection: sqlite3.Connection) -> None:
                 except sqlite3.OperationalError as error:
                     if "duplicate column" not in str(error):  # another process was faster
                         raise
+
+
+def _allow_role_requests(connection: sqlite3.Connection) -> None:
+    """Version 0.4 allowed three purposes. SQLite cannot change a CHECK, so the table is copied once."""
+    find = "SELECT sql FROM sqlite_master WHERE name = 'owner_requests'"
+    if _OLD_PURPOSES not in connection.execute(find).fetchone()["sql"]:
+        return
+    connection.execute("BEGIN IMMEDIATE")
+    with connection:
+        old = connection.execute(find).fetchone()["sql"]
+        if _OLD_PURPOSES in old:  # else another process was faster
+            new = old.replace(_OLD_PURPOSES, _PURPOSES).replace("owner_requests", "owner_requests_new", 1)
+            connection.execute(new)
+            connection.execute("INSERT INTO owner_requests_new SELECT * FROM owner_requests")
+            connection.execute("DROP TABLE owner_requests")
+            connection.execute("ALTER TABLE owner_requests_new RENAME TO owner_requests")
+            connection.execute("CREATE INDEX open_requests ON owner_requests (agent) WHERE status != 'done'")
 
 
 def _now() -> int:
@@ -237,6 +269,19 @@ def find_agent(path: Path, agent: str) -> dict | None:
 def list_agents(path: Path) -> list[dict]:
     with _open(path) as connection:
         return [dict(row) for row in connection.execute("SELECT * FROM agents ORDER BY agent")]
+
+
+def set_role_version(path: Path, agent: str, version: str) -> None:
+    """The agent now has the text and the tools of this version of its role."""
+    with _open(path) as connection:
+        connection.execute("UPDATE agents SET role_version = ? WHERE agent = ?", (version, agent))
+
+
+def list_roles(path: Path) -> list[dict]:
+    """The approved roles, without the built-in ones."""
+    with _open(path) as connection:
+        return [{"role": row["role"], **json.loads(row["data"])}
+                for row in connection.execute("SELECT role, data FROM roles ORDER BY role")]
 
 
 def set_agent_chat(path: Path, agent: str, session_id: str, started: bool) -> dict | None:
@@ -350,7 +395,10 @@ def add_request(path: Path, agent: str, role: str, project: str | None, session_
             "INSERT INTO owner_requests (agent, session_id, kind, subject, body, role, project, priority, purpose,"
             " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
             (*same, role, project, priority, purpose, _now())).fetchone()
-        if proposal:
+        if purpose == "role":
+            connection.execute("INSERT INTO role_proposals (request, role, data) VALUES (?, ?, ?)",
+                               (row["id"], proposal["role"], json.dumps(proposal["data"])))
+        elif proposal:
             connection.execute("INSERT INTO proposals (request, name, goal, brief) VALUES (?, ?, ?, ?)",
                                (row["id"], proposal["name"], proposal["goal"], proposal["brief"]))
         return dict(row), True
@@ -399,6 +447,10 @@ def answer_request(path: Path, request: int, decision: str, reply: str | None = 
         if row and decision == "approved" and row["purpose"] in _AFTER_APPROVAL:
             connection.execute("UPDATE projects SET status = ? WHERE slug = ?",
                                (_AFTER_APPROVAL[row["purpose"]], row["project"]))
+        if row and decision == "approved" and row["purpose"] == "role":
+            connection.execute("INSERT INTO roles (role, data, changed_at) SELECT role, data, ? FROM role_proposals"
+                               " WHERE request = ? ON CONFLICT (role) DO UPDATE SET data = excluded.data,"
+                               " changed_at = excluded.changed_at", (now, request))
         return dict(row) if row else None
 
 
@@ -423,6 +475,7 @@ _APPROVED = {
                "next. Do not propose it again and do not create anything for it. Tell the owner in one sentence.",
     "plan": "Start the work now, exactly as planned. Use report_status after each step, and submit_result at the end.",
     "result": "The project is finished. Thank the owner in one sentence and stop.",
+    "role": "The role is saved and shows in the Role Hub. Do not propose it again. Tell the owner in one sentence.",
 }
 _TRY_AGAIN = {
     None: "do not do it, and do not look for a way around it. If it is still needed, send a new request with "
@@ -431,12 +484,16 @@ _TRY_AGAIN = {
                "again. Without a comment, ask the owner what should change.",
     "plan": "do not start the work. Change the plan to fit the owner's comment and call submit_plan again.",
     "result": "the project is not finished. Fix what the owner's comment says and call submit_result again.",
+    "role": "nothing about the roles changed. Change the proposal to fit the owner's comment and send it again. "
+            "Without a comment, ask the owner what should change.",
 }
 
 
 def answer_message(row: dict) -> str:
     """The answer from the inbox, as the message the agent gets in its session."""
-    about = f'Answer from the owner to your request #{row["id"]} "{row["subject"]}": '
+    # The agent wrote the subject. Hermes opens a file behind an "@file:" in a message, and a wide @ is only text.
+    subject = row["subject"].replace("@", "\uff20")
+    about = f'Answer from the owner to your request #{row["id"]} "{subject}": '
     if row["decision"] == "approved":
         return f"{about}APPROVED. {_APPROVED[row['purpose']]}"
     comment = f"\n\nThe owner's comment: {row['reply']}" if row["reply"] else ""
