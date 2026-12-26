@@ -1,0 +1,6 @@
+name: pm-hub
+version: 0.1.0
+description: Pm-ai-hub, project management for Hermes agents. This first version only proves the wiring.
+requires_hermes: ">=1.1.1"
+provides_tools:
+- pm_ping
