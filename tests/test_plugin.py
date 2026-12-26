@@ -7,10 +7,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from hermes_sdk import Plugin, ToolError
-from hermes_sdk.testing import FakeServices, TestHost
+from hermes_sdk import Plugin, ToolError, turn
+from hermes_sdk.services import ClientInfo
+from hermes_sdk.surface import PromptSession
+from hermes_sdk.testing import FakeServices, FakeSession, TestHost
 
 PACKAGE = Path(__file__).parent.parent / "pm-hub"
 
@@ -29,6 +32,7 @@ hub = load_package()
 registry = hub.registry
 store = registry.store
 CEO, MANAGER = registry.CEO, registry.PROJECT_MANAGER
+QUESTION = {"kind": "approval", "subject": "May I send the offer?", "body": "It goes to the client today."}
 
 
 class StoreTest(unittest.TestCase):
@@ -96,7 +100,7 @@ class LayerTest(unittest.TestCase):
         store.set_agent(self.path, self.agent, role, project)
 
     def call(self, name, arguments=None, plugin=hub.plugin):
-        with TestHost(plugin, services=FakeServices(profile_home=self.home)) as host:
+        with TestHost(plugin, services=FakeServices(profile_home=self.home, session_id="s1")) as host:
             result = host.call_tool(name, arguments or {})
         return {"error": result.message} if isinstance(result, ToolError) else result
 
@@ -106,14 +110,14 @@ class LayerTest(unittest.TestCase):
     def test_every_role_and_tool(self):
         may = {
             None: {"pm_ping"},
-            CEO: {"pm_ping", "list_projects", "get_project", "list_roles"},
-            MANAGER: {"pm_ping", "list_projects", "get_project"},
+            CEO: {"pm_ping", "list_projects", "get_project", "list_roles", "ask_owner"},
+            MANAGER: {"pm_ping", "list_projects", "get_project", "ask_owner"},
         }
         for role, allowed in may.items():
             if role:
                 self.be(role, "alpha" if role == MANAGER else None)
             for entry in registry.TOOLS:
-                arguments = {"project": "alpha"} if entry.name == "get_project" else {}
+                arguments = {"get_project": {"project": "alpha"}, "ask_owner": QUESTION}.get(entry.name, {})
                 with self.subTest(role=role, tool=entry.name):
                     refused = "error" in self.call(entry.name, arguments)
                     self.assertEqual(refused, entry.name not in allowed)
@@ -220,6 +224,123 @@ class ToolTest(unittest.TestCase):
     def test_a_failing_event_does_not_lose_the_ping(self):
         with patch.object(self.events, "emit", side_effect=RuntimeError("no event service")):
             self.assertEqual(len(self.ping()), 1)
+
+
+class RequestTest(unittest.TestCase):
+    """A request to the owner, from the tool call to Done."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = folder.name
+        self.path = store.database(self.home)
+        with self.host() as host:
+            host.call_tool("pm_ping", {})
+        self.agent = store.list_pings(self.path)[0]["agent"]  # the name Hermes' stand-in services call with
+        store.add_project(self.path, "alpha", "Alpha")
+        store.set_agent(self.path, self.agent, MANAGER, "alpha")
+
+    def host(self, session="s1", **facts):
+        # "s1-later" is what Hermes calls the conversation "s1" after compressing it.
+        lineage = {"s1-later": ("s1", "s1-later")}
+        sessions = SimpleNamespace(lineage=lambda session_id: lineage.get(session_id, (session_id,)))
+        services = FakeServices(profile_home=self.home, session=FakeSession(session, **facts), sessions=sessions)
+        self.events = services.events
+        return TestHost(hub.plugin, services=services)
+
+    def ask(self, session="s1", **changes):
+        with self.host(session) as host:
+            result = host.call_tool("ask_owner", {**QUESTION, **changes})
+        return {"error": result.message} if isinstance(result, ToolError) else result
+
+    def turn(self, message, session="s1", end=None, client=ClientInfo(name="desktop"), **facts):
+        """The agent gets a message and, unless `end` says otherwise, finishes the turn."""
+        with self.host(session, turn_client=client, **facts) as host:
+            added = host.fire_hook(turn.before_start, {
+                "session_id": session, "user_message": message, "conversation_history": [], "is_first_turn": False})
+            host.fire_hook(turn.end, {
+                "session_id": session, "completed": True, "failed": False, "interrupted": False, **(end or {})})
+        return added[0]
+
+    def row(self, number=1):
+        return next(r for r in store.list_requests(self.path) if r["id"] == number)
+
+    def test_a_request_keeps_who_asked_and_is_announced(self):
+        self.assertEqual(self.ask(priority="high")["request"], 1)
+        self.assertEqual(self.events.emitted, [("requests.changed", {"id": 1})])
+        row = self.row()
+        self.assertEqual([row[k] for k in ("agent", "role", "project", "project_name", "session_id", "status", "priority")],
+                         [self.agent, MANAGER, "alpha", "Alpha", "s1", "needs_you", "high"])
+
+    def test_the_same_open_request_is_stored_once(self):
+        self.assertEqual(self.ask()["request"], self.ask()["request"])
+        self.assertEqual(self.ask(body="Something else.")["request"], 2)
+
+    def test_bad_requests_are_refused(self):
+        for wrong in ({"subject": " "}, {"body": ""}, {"subject": "x" * 161}):
+            with self.subTest(wrong):
+                self.assertIn("error", self.ask(**wrong))
+        self.assertIn("error", self.ask(session=""))
+        with self.host(delegated_child=True) as host:
+            self.assertIn("subagent", host.call_tool("ask_owner", QUESTION).message)
+        self.assertEqual(store.list_requests(self.path), [])
+
+    def test_the_order_of_the_list(self):
+        for subject, priority in (("a", "normal"), ("b", "urgent"), ("c", "high"), ("d", "urgent"), ("e", "urgent")):
+            self.ask(subject=subject, priority=priority)
+        store.answer_request(self.path, 5, "approved")
+        self.assertEqual([r["subject"] for r in store.list_requests(self.path)], ["b", "d", "c", "a", "e"])
+
+    def test_an_approval_from_the_inbox_goes_to_the_agent_and_ends_done(self):
+        self.ask()
+        row = store.answer_request(self.path, 1, "approved")
+        self.turn("Something from a job", client=None)
+        self.assertEqual((self.row()["status"], self.row()["delivered_at"]), ("with_pm", None))
+        self.assertIsNone(self.turn(store.answer_message(row), end={"completed": False, "interrupted": True}))
+        self.assertEqual(self.row()["status"], "with_pm")
+        self.assertTrue(self.row()["delivered_at"])
+        self.turn("Go on")
+        self.assertEqual((self.row()["status"], self.row()["decision"]), ("done", "approved"))
+
+    def test_an_answer_is_final(self):
+        self.ask()
+        denied = store.answer_request(self.path, 1, "denied")
+        self.assertIn("DENIED", store.answer_message(denied))
+        self.assertIsNone(store.answer_request(self.path, 1, "approved"))
+        self.turn(store.answer_message(denied))
+        self.turn("Yes, do it after all")
+        self.assertEqual(self.row()["decision"], "denied")
+        self.assertIsNone(store.set_request_priority(self.path, 1, "urgent"))
+        self.assertEqual(self.ask()["request"], 2)  # the same question again is a new request
+
+    def test_what_the_owner_types_in_the_chat_is_the_reply(self):
+        self.ask()
+        added = self.turn("Only if it is below 500 euros")
+        self.assertIn("May I send the offer?", added["context"])
+        self.assertEqual((self.row()["decision"], self.row()["reply"], self.row()["status"]),
+                         ("replied", "Only if it is below 500 euros", "done"))
+
+    def test_an_answer_is_followed_after_the_chat_was_compressed(self):
+        self.ask()
+        self.turn(store.answer_message(store.answer_request(self.path, 1, "approved")), session="s1-later")
+        self.assertEqual(self.row()["status"], "done")
+
+    def test_nothing_else_counts_as_a_reply(self):
+        self.ask()
+        self.turn("approved", client=None)
+        self.turn("approved", turn_origin="delegation_result")
+        self.turn("approved", delegated_child=True)
+        self.turn("approved", session="another")
+        fake = {**self.row(), "decision": "approved", "id": 1}
+        self.turn(store.answer_message(fake), client=None)
+        self.assertEqual(self.row()["status"], "needs_you")
+
+    def test_the_rule_is_only_in_the_prompt_of_agents_with_a_role(self):
+        section = next(s for s in hub.plugin.surfaces if getattr(s, "id", "") == "ask-owner")
+        services = SimpleNamespace(profile_home=Path(self.home), profile=self.agent)
+        self.assertIn("ask_owner", section.content(PromptSession(), services))
+        store.remove_agent(self.path, self.agent)
+        self.assertEqual(section.content(PromptSession(), services), "")
 
 
 if __name__ == "__main__":

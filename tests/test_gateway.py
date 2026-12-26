@@ -18,6 +18,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from websockets.sync.client import connect
+
 PACKAGE = Path(__file__).parent.parent / "pm-hub"
 HOME = Path(os.environ["HERMES_HOME"])
 HERMES = [os.environ["HERMES_TEST_PYTHON"], "-m", "hermes_cli.main"]
@@ -80,6 +82,40 @@ def free_port():
         return probe.getsockname()[1]
 
 
+class Page:
+    """The gateway connection of an open page, with the two calls Hermes' own client makes for a message."""
+
+    def __init__(self, port):
+        token = (HOME / "webapp" / "session-token").read_text().strip()
+        self._socket = connect(f"ws://127.0.0.1:{port}/api/ws?token={token}", max_size=None)
+        self.close = self._socket.close
+        self._seen, self._calls = [], 0
+        self._call("client.capabilities", {"client": {"name": "test-page"}})
+
+    def _call(self, method, params):
+        self._calls += 1
+        self._socket.send(json.dumps({"jsonrpc": "2.0", "id": self._calls, "method": method, "params": params}))
+        while True:
+            frame = json.loads(self._socket.recv(timeout=30))
+            if frame.get("id") == self._calls and "method" not in frame:
+                if "error" in frame:
+                    raise AssertionError(f"{method}: {frame['error']}")
+                return frame["result"]
+            self._seen.append(frame)
+
+    def send(self, session_id, profile, text, submission_id):
+        target = {"session_id": session_id, "profile": profile}
+        self._call("session.resume", {**target, "omit_messages": True})
+        self._call("prompt.submit", {**target, "text": text, "submission_id": submission_id})
+
+    def submit(self, row):
+        self.send(row["session_id"], row["agent"], row["delivery"]["message"], row["delivery"]["submission_id"])
+
+    def events(self):
+        self._call("ping", {})
+        return {frame.get("params", {}).get("type") for frame in self._seen}
+
+
 class GatewayTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -125,11 +161,14 @@ class GatewayTest(unittest.TestCase):
         }))
 
     @classmethod
-    def get(cls, path, login=True):
+    def get(cls, path, login=True, body=None):
+        """GET, or POST when there is a body."""
         token = HOME / "webapp" / "session-token"
         headers = {"X-Hermes-Session-Token": token.read_text().strip()} if login and token.exists() else {}
         try:
-            request = urllib.request.Request(f"http://127.0.0.1:{cls.port}{path}", headers=headers)
+            data = None if body is None else json.dumps(body).encode()
+            headers["content-type"] = "application/json"
+            request = urllib.request.Request(f"http://127.0.0.1:{cls.port}{path}", data, headers)
             with urllib.request.urlopen(request, timeout=30) as reply:
                 return reply.status, json.load(reply)
         except urllib.error.HTTPError as error:
@@ -140,6 +179,57 @@ class GatewayTest(unittest.TestCase):
     def chat(self, agent, message):
         chat = subprocess.run([*HERMES, "-p", agent, "-z", message], capture_output=True, text=True, timeout=60)
         self.assertEqual(chat.returncode, 0, chat.stderr)
+
+    def until(self, condition, what):
+        deadline = time.monotonic() + 20
+        while not (found := condition()):
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.1)
+        return found
+
+    def test_an_answer_continues_the_closed_session_it_belongs_to(self):
+        path = store.database(HOME)
+        store.add_project(path, "gamma", "Gamma")
+        store.set_agent(path, "second", "project-manager", "gamma")
+        self.addCleanup(store.remove_agent, path, "second")
+        page = Page(self.port)
+        self.addCleanup(page.close)
+
+        def ask_and_answer(subject, decision):
+            self.chat("second", ask("ask_owner", {"kind": "approval", "subject": subject, "body": "Details."}))
+            rows = self.get("/api/plugins/pm-hub/requests")[1]["requests"]
+            row = next(r for r in rows if r["subject"] == subject)
+            self.assertEqual((row["status"], row["project_name"], row["agent"]), ("needs_you", "Gamma", "second"))
+            route = f"/api/plugins/pm-hub/requests/{row['id']}"
+            self.assertEqual(self.get(f"{route}/priority", body={"priority": "urgent"})[0], 200)
+            status, saved = self.get(f"{route}/answer", body={"decision": decision})
+            self.assertEqual((status, saved["request"]["status"]), (200, "with_pm"))
+            self.assertEqual(self.get(f"{route}/answer", body={"decision": "approved"})[0], 409)
+            # Twice, as after a lost connection: the agent must get it once.
+            page.submit(saved["request"])
+            page.submit(saved["request"])
+            self.until(lambda: self.request(row["id"])["status"] == "done", "The agent never finished with the answer")
+            page.submit(saved["request"])
+            messages = self.get(f"/api/sessions/{row['session_id']}/messages?profile=second")[1]["messages"]
+            answers = [m for m in messages if m["role"] == "user" and "Answer from the owner" in str(m["content"])]
+            self.assertEqual(len(answers), 1)
+            return str(answers[0]["content"])
+
+        self.assertIn("APPROVED", ask_and_answer("May I send it?", "approved"))
+        self.assertIn("DENIED", ask_and_answer("May I delete it?", "denied"))
+        self.assertEqual(self.get("/api/plugins/pm-hub/requests/1/answer", body={"decision": "maybe"})[0], 422)
+        self.assertEqual(self.get("/api/plugins/pm-hub/requests", login=False)[0], 401)
+        self.assertIn("plugin.pm-hub.requests.changed", page.events())
+
+        # The owner writes in the chat instead.
+        self.chat("second", ask("ask_owner", {"kind": "information", "subject": "Which colour?", "body": "For the logo."}))
+        row = next(r for r in store.list_requests(path) if r["subject"] == "Which colour?")
+        page.send(row["session_id"], "second", "Blue, please", "typed-1")
+        self.until(lambda: self.request(row["id"])["status"] == "done", "The reply was not noticed")
+        self.assertEqual(self.request(row["id"])["reply"], "Blue, please")
+
+    def request(self, number):
+        return next(r for r in store.list_requests(store.database(HOME)) if r["id"] == number)
 
     def test_the_role_check_holds_through_the_bridge_and_in_a_subagent(self):
         path = store.database(HOME)

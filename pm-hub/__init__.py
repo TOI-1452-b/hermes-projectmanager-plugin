@@ -1,8 +1,10 @@
-"""Pm-ai-hub, agent half: the tools an agent can call. They are all defined in ``registry.py``."""
+"""Pm-ai-hub, agent half: the tools an agent can call (``registry.py``) and the way back for the
+owner's answers (``answers.py``)."""
 
 from hermes_sdk import Plugin
 
-from . import registry
+from . import answers, registry
 
 plugin = Plugin()
 registry.register(plugin)
+answers.register(plugin)

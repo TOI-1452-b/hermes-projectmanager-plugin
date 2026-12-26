@@ -52,6 +52,29 @@ CREATE TABLE IF NOT EXISTS calls (
     created_at INTEGER NOT NULL,
     finished_at INTEGER
 );
+
+-- What agents asked the owner. A row is never deleted, and an answer is never changed.
+-- status: needs_you (waiting for the owner), with_pm (answered, the agent is on it) or done.
+CREATE TABLE IF NOT EXISTS owner_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent TEXT NOT NULL,
+    role TEXT NOT NULL,
+    project TEXT REFERENCES projects (slug),
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('approval', 'information')),
+    priority TEXT NOT NULL CHECK (priority IN ('urgent', 'high', 'normal')),
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'needs_you' CHECK (status IN ('needs_you', 'with_pm', 'done')),
+    decision TEXT CHECK (decision IN ('approved', 'denied', 'replied')),
+    reply TEXT,
+    created_at INTEGER NOT NULL,
+    answered_at INTEGER,
+    delivered_at INTEGER,
+    closed_at INTEGER,
+    CHECK ((status = 'needs_you') = (decision IS NULL))
+);
+CREATE INDEX IF NOT EXISTS open_requests ON owner_requests (agent) WHERE status != 'done';
 """
 
 # A log row keeps the start of a long result, so the log does not become a second copy of the data.
@@ -169,3 +192,87 @@ def list_calls(path: Path, limit: int = 100) -> list[dict]:
     """The latest tool calls, newest first."""
     with _open(path) as connection:
         return [dict(row) for row in connection.execute("SELECT * FROM calls ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+def add_request(path: Path, agent: str, role: str, project: str | None, session_id: str, kind: str, priority: str,
+                subject: str, body: str) -> tuple[dict, bool]:
+    """Store a request to the owner. Asking the same again while it is open gives the open one and False."""
+    same = (agent, session_id, kind, subject, body)
+    with _open(path) as connection:
+        # One statement, so two calls at the same moment cannot both add it.
+        added = connection.execute(
+            "INSERT INTO owner_requests (agent, session_id, kind, subject, body, role, project, priority, created_at)"
+            " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM owner_requests WHERE agent = ?"
+            " AND session_id = ? AND kind = ? AND subject = ? AND body = ? AND status = 'needs_you')",
+            (*same, role, project, priority, _now(), *same)
+        ).rowcount
+        row = connection.execute(
+            "SELECT * FROM owner_requests WHERE agent = ? AND session_id = ? AND kind = ? AND subject = ?"
+            " AND body = ? AND status = 'needs_you'", same).fetchone()
+        return dict(row), bool(added)
+
+
+def list_requests(path: Path, done_limit: int = 200) -> list[dict]:
+    """Every open request and the latest closed ones. Needs you first, then by priority, then oldest first."""
+    with _open(path) as connection:
+        rows = connection.execute(
+            "SELECT r.*, p.name AS project_name FROM owner_requests r LEFT JOIN projects p ON p.slug = r.project"
+            " WHERE status != 'done' OR id IN"
+            " (SELECT id FROM owner_requests WHERE status = 'done' ORDER BY closed_at DESC, id DESC LIMIT ?)"
+            " ORDER BY CASE status WHEN 'needs_you' THEN 0 WHEN 'with_pm' THEN 1 ELSE 2 END,"
+            " CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, created_at, id", (done_limit,))
+        return [dict(row) for row in rows]
+
+
+def open_requests(path: Path, agent: str) -> list[dict]:
+    """The requests of one agent that are not done, oldest first."""
+    if not path.exists():
+        return []
+    with _open(path) as connection:
+        rows = connection.execute(
+            "SELECT * FROM owner_requests WHERE agent = ? AND status != 'done' ORDER BY id", (agent,))
+        return [dict(row) for row in rows]
+
+
+def _change_request(path: Path, request: int, change: str, values: tuple, only_if: str) -> dict | None:
+    with _open(path) as connection:
+        row = connection.execute(f"UPDATE owner_requests SET {change} WHERE id = ? AND {only_if} RETURNING *",
+                                 (*values, request)).fetchone()
+        return dict(row) if row else None
+
+
+def answer_request(path: Path, request: int, decision: str, reply: str | None = None,
+                   delivered: bool = False) -> dict | None:
+    """Record the owner's answer. None when there is no such request or it already has an answer."""
+    now = _now()
+    return _change_request(path, request, "status = 'with_pm', decision = ?, reply = ?, answered_at = ?, delivered_at = ?",
+                           (decision, reply, now, now if delivered else None), "status = 'needs_you'")
+
+
+def deliver_request(path: Path, request: int) -> dict | None:
+    """The answer reached the agent."""
+    return _change_request(path, request, "delivered_at = ?", (_now(),), "status = 'with_pm' AND delivered_at IS NULL")
+
+
+def close_request(path: Path, request: int) -> dict | None:
+    """The agent finished its work on the answer."""
+    return _change_request(path, request, "status = 'done', closed_at = ?", (_now(),),
+                           "status = 'with_pm' AND delivered_at IS NOT NULL")
+
+
+def set_request_priority(path: Path, request: int, priority: str) -> dict | None:
+    return _change_request(path, request, "priority = ?", (priority,), "status != 'done'")
+
+
+def answer_message(row: dict) -> str:
+    """The answer from the inbox, as the message the agent gets in its session."""
+    about = f'Answer from the owner to your request #{row["id"]} "{row["subject"]}": '
+    if row["decision"] == "approved":
+        return about + "APPROVED. Continue with exactly what you asked for."
+    return about + ("DENIED. This is final for this request: do not do it, and do not look for a way around it. "
+                    "If it is still needed, send a new request with ask_owner and say what changed.")
+
+
+def answer_submission(row: dict) -> str:
+    """The id the answer is sent under. Hermes runs a message with the same id only once."""
+    return f"pm-hub-request-{row['id']}-{row['created_at']}"

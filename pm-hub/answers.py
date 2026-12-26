@@ -1,0 +1,94 @@
+"""Follow the owner's answer into the agent's session, and add the rule about asking to the prompt.
+
+The CEO Inbox page sends an approval or a denial into the session as a normal message. These hooks see
+it arrive, and see the agent finish with it. They also notice when the owner answers by writing in the
+chat itself.
+"""
+
+import logging
+
+from hermes_sdk import HookContext, Plugin, Services, turn
+from hermes_sdk.hooks import AddContext, TurnEnded, TurnInput
+from hermes_sdk.surface import PromptSession
+
+from .dashboard import store
+
+logger = logging.getLogger(__name__)
+
+_RULE = """You have a role in Pm-ai-hub, and the owner of the company is a human. Before you do anything you \
+may not decide alone (spending money, publishing or sending something outside, deleting, giving access, \
+changing scope or a deadline), ask with the tool ask_owner and wait. Also use it for a question only the \
+owner can answer. Only a clear yes from the owner is an approval. A denial is final for that request."""
+
+
+def register(plugin: Plugin) -> None:
+    plugin.on(turn.before_start)(turn_starts)
+    plugin.on(turn.end)(turn_ends)
+    plugin.system_prompt_section("ask-owner", rule_about_asking)
+
+
+def rule_about_asking(session: PromptSession, services: Services) -> str:
+    """Only for agents with a role. Every other agent's prompt stays as it is."""
+    path = store.database(services.profile_home)
+    return _RULE if path.exists() and store.find_agent(path, services.profile) else ""
+
+
+def turn_starts(ctx: HookContext, event: TurnInput) -> AddContext | None:
+    requests = _requests_here(ctx, event.session_id)
+    if not requests:
+        return None
+    path = store.database(ctx.services.profile_home)
+    message = str(event.user_message)
+
+    # An answer the page sent. Hermes can put several waiting messages into one turn.
+    sent = [r for r in requests if r["status"] == "with_pm" and store.answer_message(r) in message]
+    if sent:
+        for request in sent:
+            store.deliver_request(path, request["id"])
+        _announce(ctx)
+        return None
+
+    # Something the owner typed in this chat. Hermes names the client only for a turn that came from an
+    # app window, so a scheduled job, another agent or a background result never counts as a reply.
+    waiting = [r for r in requests if r["status"] == "needs_you"]
+    if not waiting or ctx.session.turn_client is None or ctx.session.turn_origin is not None:
+        return None
+    replied = [r for r in waiting if store.answer_request(path, r["id"], "replied", message, delivered=True)]
+    if not replied:
+        return None
+    _announce(ctx)
+    listed = ", ".join(f'#{r["id"]} "{r["subject"]}" ({r["kind"]})' for r in replied)
+    return AddContext(
+        f"[Pm-ai-hub: the owner wrote this in the chat while these requests of yours were waiting: {listed}. "
+        "It counts as the reply to them, and they are now closed in the CEO Inbox. It is an approval only if it "
+        "clearly says yes to that request. If something is still undecided, answer the owner and send a new "
+        "request with ask_owner.]")
+
+
+def turn_ends(ctx: HookContext, event: TurnEnded) -> None:
+    # After a crash or a stop the request stays "With PM": the agent has not finished with the answer.
+    if not event.completed or event.failed or event.interrupted:
+        return
+    path = store.database(ctx.services.profile_home)
+    closed = [r for r in _requests_here(ctx, event.session_id) if store.close_request(path, r["id"])]
+    if closed:
+        _announce(ctx)
+
+
+def _requests_here(ctx: HookContext, session_id: str | None) -> list[dict]:
+    """This agent's open requests from this conversation."""
+    if not session_id or ctx.session.in_delegated_child() or ctx.session.fork_origin:
+        return []
+    requests = store.open_requests(store.database(ctx.services.profile_home), ctx.services.profile)
+    if all(r["session_id"] == session_id for r in requests):
+        return requests
+    # Hermes gives a long conversation a new session id when it compresses it.
+    conversation = {session_id, *ctx.services.sessions.lineage(session_id)}
+    return [r for r in requests if r["session_id"] in conversation]
+
+
+def _announce(ctx: HookContext) -> None:
+    try:
+        ctx.services.events.emit("requests.changed", {})
+    except RuntimeError:
+        logger.debug("pm-hub: no event service here", exc_info=True)

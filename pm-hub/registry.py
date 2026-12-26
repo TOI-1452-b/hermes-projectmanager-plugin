@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from inspect import Parameter, Signature, signature
 from pathlib import Path
+from typing import Literal
 
 from hermes_sdk import Plugin, ToolCall, ToolError
 
@@ -23,6 +24,8 @@ logger = logging.getLogger(__name__)
 CEO = "ceo"
 PROJECT_MANAGER = "project-manager"
 ROLES = {CEO: "CEO", PROJECT_MANAGER: "Project Manager"}
+
+SUBJECT_LIMIT = 160
 
 
 class Refused(Exception):
@@ -39,6 +42,7 @@ class Caller:
     session_id: str
     database: Path
     emit: Callable[[str, dict], object]
+    subagent: bool = False
 
     @property
     def scope(self) -> str | None:
@@ -100,6 +104,35 @@ def list_roles(caller: Caller) -> dict:
     ]}
 
 
+def ask_owner(caller: Caller, kind: Literal["approval", "information"], subject: str, body: str,
+              priority: Literal["urgent", "high", "normal"] = "normal") -> dict:
+    """Ask the owner of the company and wait for the answer. Call this before you do anything you may not
+    decide alone, and when you need something only the owner knows. It puts one line in the owner's CEO
+    Inbox. The answer comes later, as a message in this chat.
+
+    kind: "approval" when the owner has to say yes or no, "information" when you need an answer in words.
+    subject: one sentence that says what you need. The owner sees only this line in the list.
+    body: what you want to do or know, why, and what happens after a yes or a no.
+    priority: "urgent" only when work stands still or damage is near, "high" when it blocks you soon."""
+    if caller.subagent:
+        raise Refused("A subagent cannot ask the owner, because the answer would not reach it. "
+                      "End your work and tell the agent that started you what has to be asked.")
+    if not caller.session_id:
+        raise Refused("ask_owner only works inside a chat, because the answer comes back into it.")
+    subject, body = " ".join(subject.split()), body.strip()
+    if not subject or not body:
+        raise Refused("Give a subject and a body.")
+    if len(subject) > SUBJECT_LIMIT:
+        raise Refused(f"The subject is one line of at most {SUBJECT_LIMIT} characters. Move the details to the body.")
+    row, added = store.add_request(caller.database, caller.agent, caller.role, caller.project, caller.session_id,
+                                   kind, priority, subject, body)
+    if added:
+        caller.announce("requests.changed", {"id": row["id"]})
+    return {"request": row["id"], "status": "waiting for the owner", "next":
+            "You have no answer yet. Do not do what you asked about, and do not ask again. Finish what does not "
+            "depend on the answer, then tell the user it is waiting in the CEO Inbox and end your turn."}
+
+
 # --- the registry ------------------------------------------------------------------------------
 
 
@@ -124,6 +157,8 @@ TOOLS = (
     Entry(pm_ping, "Leave a ping on the Pm-ai-hub page", roles=None),
     Entry(list_projects, "List the Pm-ai-hub projects you may see", roles=frozenset({CEO, PROJECT_MANAGER})),
     Entry(get_project, "Read one Pm-ai-hub project", roles=frozenset({CEO, PROJECT_MANAGER})),
+    Entry(ask_owner, "Ask the owner for an approval or an answer, before doing what you may not decide alone",
+          roles=frozenset({CEO, PROJECT_MANAGER})),
     Entry(list_roles, "List the Pm-ai-hub roles and their tools", roles=frozenset({CEO})),
 )
 
@@ -144,7 +179,8 @@ def _guarded(entry: Entry) -> Callable[..., object]:
         database = store.database(services.profile_home)
         member = store.find_agent(database, services.profile) or {"role": None, "project": None}
         caller = Caller(services.profile, member["role"], member["project"], ctx.session_id, database,
-                        lambda event, payload: services.events.emit(event, payload))
+                        lambda event, payload: services.events.emit(event, payload),
+                        subagent=ctx.session.in_delegated_child())
         # Logged before anything runs: a call that cannot be logged does not happen.
         call = store.start_call(database, caller.agent, caller.role, caller.project, caller.session_id,
                                 entry.name, json.dumps(arguments, default=str))

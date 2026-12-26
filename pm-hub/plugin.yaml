@@ -1,9 +1,13 @@
 name: pm-hub
-version: 0.2.0
-description: Pm-ai-hub, project management for Hermes agents. This version has the tool layer.
+version: 0.3.0
+description: Pm-ai-hub, project management for Hermes agents. This version has the tool layer and the CEO Inbox.
 requires_hermes: ">=1.1.1"
 provides_tools:
+  - ask_owner
   - get_project
   - list_projects
   - list_roles
   - pm_ping
+provides_hooks:
+  - on_session_end
+  - pre_llm_call
