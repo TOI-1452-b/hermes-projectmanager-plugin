@@ -74,12 +74,16 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(self.judge("bitwarden", wrong, 1, "Fetch failed: 400"), ([True, False, False], "Fetch failed: 400"))
         self.assertEqual(self.judge("bitwarden", absent, 1, "")[0], [False] * 3)
 
+    def test_the_reply_to_the_vault_message_stays_open_in_the_chat(self):
+        # The Webapp folds the reply to every text that starts like this (AGENT_MESSAGE_RE).
+        self.assertNotRegex(registry.store.VAULT_MESSAGE, r"(?i)^\W*message from")
+
     def test_the_install_command_is_only_for_a_container(self):
         vault = registry.vault
         with patch.object(vault.platform, "system", return_value="Linux"), \
-                patch.object(vault.platform, "machine", return_value="x86_64"), \
-                patch.object(vault.Path, "home", return_value=Path("/data dir")):
-            with patch.dict(vault.os.environ, PATH="/bin:/data dir/.local/bin"):
+                patch.object(vault.platform, "machine", return_value="x86_64"):
+            # A named agent's home folder is another one. The line must stay the same.
+            with patch.dict(vault.os.environ, PATH="/bin:/data dir/.local/bin", HOME="/data dir/profiles/ceo/home"):
                 self.assertIn("_amd64_", vault.install_op())
                 self.assertIn("'/data dir/.local/bin/op'", vault.install_op())
             with patch.dict(vault.os.environ, PATH="/bin"):

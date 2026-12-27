@@ -537,7 +537,8 @@ def save_vault_check(path: Path, provider: str, passed: bool) -> dict | None:
         return dict(ceo) if ceo else None
 
 
-VAULT_MESSAGE = ("Message from Pm-ai-hub: a vault is connected and Hermes' test read passed. Projects are unlocked. Tell "
+# Not "Message from …": the Webapp takes that for a chat between two agents and folds the reply away.
+VAULT_MESSAGE = ("Pm-ai-hub: a vault is connected and Hermes' test read passed. Projects are unlocked. Tell "
                  "the owner in one sentence, then continue with what they wanted.")
 
 

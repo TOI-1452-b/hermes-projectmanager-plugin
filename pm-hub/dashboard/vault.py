@@ -8,7 +8,6 @@ import os
 import platform
 import re
 import shlex
-from pathlib import Path
 
 NAMES = {"onepassword": "1Password", "bitwarden": "Bitwarden"}
 
@@ -60,9 +59,11 @@ def install_op() -> str | None:
     None on a computer where the owner installs programs the usual way.
     """
     machine = _OP_MACHINES.get(platform.machine())
-    folder = Path.home() / ".local" / "bin"
-    if platform.system() != "Linux" or machine is None or str(folder) not in os.environ.get("PATH", "").split(os.pathsep):
+    # From PATH, not from the home folder: in a container a named agent can run with a home folder of its own.
+    folder = next((entry for entry in os.environ.get("PATH", "").split(os.pathsep)
+                   if entry.endswith("/.local/bin")), None)
+    if platform.system() != "Linux" or machine is None or folder is None:
         return None
     address = f"https://cache.agilebits.com/dist/1P/op2/pkg/v{_OP_VERSION}/op_linux_{machine}_v{_OP_VERSION}.zip"
     return (f'cd "$(mktemp -d)" && curl -fsSLo op.zip {address} && python3 -m zipfile -e op.zip . '
-            f"&& install -D -m 755 op {shlex.quote(str(folder / 'op'))} && op --version")
+            f"&& install -D -m 755 op {shlex.quote(folder + '/op')} && op --version")
