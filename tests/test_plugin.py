@@ -563,6 +563,39 @@ class RequestTest(unittest.TestCase):
         self.assertEqual((self.row()["status"], len(store.list_setups(self.path))), ("needs_you", 1))
 
 
+class ManyProjectsTest(unittest.TestCase):
+    def test_the_lists_do_not_ask_hermes_for_the_home_again_and_again(self):
+        spec = importlib.util.spec_from_file_location("pm_hub_api_under_test", PACKAGE / "dashboard" / "plugin_api.py")
+        api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(api)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        home, asked = Path(folder.name).resolve(), []
+
+        class Services:
+            @property
+            def profile_home(self):
+                asked.append(1)
+                return home
+
+        path = store.database(home)
+        for number in range(50):
+            store.add_project(path, f"p{number}", f"Project {number}")
+            store.set_agent(path, f"pm-{number}", MANAGER, f"p{number}")
+        router = api.dashboard_backend.build_router(SimpleNamespace(services=Services()))
+        read = {route.path: route.endpoint for route in router.routes}
+        asked.clear()
+        listed = read["/projects"]()["projects"]
+        self.assertEqual(len(listed), 50)
+        self.assertEqual(listed[0]["start"]["cwd"], str(registry.projects.folder(home, listed[0]["project"])))
+        self.assertLess(len(asked), 5)
+        asked.clear()
+        agents = read["/roles"]()["agents"]
+        self.assertEqual(len(agents), 50)
+        self.assertEqual(agents[0]["folder"], str(registry.projects.folder(home, agents[0]["agent"].replace("pm-", "p"))))
+        self.assertLess(len(asked), 5)
+
+
 class ProjectFolderTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

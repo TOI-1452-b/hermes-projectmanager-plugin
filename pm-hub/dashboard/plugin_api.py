@@ -151,16 +151,17 @@ class Backend:
 
         @router.get("/projects")
         def project_list() -> dict:
-            path = database()
+            # Asking Hermes for the home takes about 0.1 seconds, so not once per project.
+            path, root = database(), home()
             agents = {row["agent"]: row for row in store.list_agents(path)}
             ceo = next((row for row in agents.values() if row["role"] == "ceo"), None)
             setup = next((row for row in store.list_setups(path) if row["request"] is None), None)
             return {
                 "vault": store.vault(path),
-                "ceo": ceo and {**ceo, "start": _first_message(home(), ceo)},
+                "ceo": ceo and {**ceo, "start": _first_message(root, ceo)},
                 "setup": setup and setup_state(setup),
                 "projects": [{**row, "start": row["project_manager"] and
-                              _first_message(home(), agents[row["project_manager"]], row)}
+                              _first_message(root, agents[row["project_manager"]], row)}
                              for row in store.list_projects(path)],
             }
 
@@ -210,14 +211,14 @@ class Backend:
         @router.get("/roles")
         def role_list() -> dict:
             """The roles, and for each agent what its role says it must have. The page compares and re-applies."""
-            path = database()
+            path, root = database(), home()  # once, as in project_list
             custom, names = store.list_roles(path), {row["project"]: row["name"] for row in store.list_projects(path)}
             agents = []
             for row in store.list_agents(path):
                 role = roles.find(row["role"], custom)
                 if role is None:
                     continue
-                folder = projects.folder(home(), row["project"]) if row["project"] else roles.company(home())
+                folder = projects.folder(root, row["project"]) if row["project"] else roles.company(root)
                 soul = roles.text(row["role"], role, folder, names.get(row["project"], ""))
                 agents.append({"agent": row["agent"], "role": role["name"], "soul": soul, "folder": str(folder),
                                "toolsets_off": roles.TOOLSETS_OFF, "version": roles.version(soul),

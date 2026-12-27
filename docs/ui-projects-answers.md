@@ -41,7 +41,10 @@ Yes, all of it. Two values are worked out from what is loaded:
 - **Access** with Revoke is on the Overview tab.
 - **Very narrow**: after Updated and Project Manager, Latest report hides too.
 
+## Speed with many projects
+
+`GET /projects` and `GET /roles` took about 5 seconds with 50 projects, because they asked Hermes for the home folder once for each. Now they ask once, and take 0.2 to 0.5 seconds.
+
 ## Limits
 
-- `GET /projects` gets slow with many projects: about 5 seconds for 50 in the local preview. The server looks up its home folder again for each project. With one lookup it took 0.2 seconds. This ticket changes no backend file, so it is still open.
 - A project folder shows at most 500 files, as before.
