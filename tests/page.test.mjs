@@ -724,6 +724,28 @@ test('during an update a message names the agent until all are done, and a failu
   assert.deepEqual(saved, ['/agents/pm-b/role', '/agents/pm-c/role'])
 })
 
+test('when the server part is replaced during an update, the agents are updated again with its rules', async () => {
+  // Right after an update of the plugin the old server part answers first, without the limit of turns.
+  let version = 'old'
+  let has = 'none'
+  const rest = async (path, options) => {
+    if (options) has = options.body.version
+    const limits = version === 'new' ? { goal_turns: 100 } : {}
+    return { requests: [], roles, agents: [holder({ agent: 'pm-a', version, up_to_date: has === version, ...limits })] }
+  }
+  const { called } = load({
+    rest,
+    call: (kind, method) => {
+      if (method === 'plugins.manage') version = 'new'
+      return { code: 0, output: '', gateway_reloaded: true }
+    }
+  })
+  await settled()
+  assert.equal(has, 'new')
+  assert.ok(called.some(([, method, params]) => method === 'cli.exec' && params.argv.includes('goals.max_turns')))
+  assert.equal(called.filter(([kind, notice]) => kind === 'notify' && notice.kind === 'success').length, 1)
+})
+
 test('an approved access can get a last day, and only that kind of request asks for one', async () => {
   for (const [purpose, day, sent] of [
     ['access', '2030-01-31', { decision: 'approved', ends_at: new Date(2030, 0, 31, 23, 59, 59, 999).getTime() }],

@@ -1208,7 +1208,7 @@ const PROJECT_COLUMNS = [
   {
     id: 'status',
     label: 'Status',
-    width: '8rem',
+    width: '9rem',
     cell: row => jsx(Badge, { variant: row.archived_at ? 'muted' : PROJECT_BADGE[stateOf(row)], children: statusOf(row) }),
     sort: statusOf
   }
@@ -1798,6 +1798,14 @@ async function applyRolesNow(rest, look) {
       message: `${failed.join(' ')} Reload the page to try again.`
     })
   } else if (old.length) {
+    // Right after an update the server part can still be the old one, and loading an agent's code brings the new one.
+    // Then the agents got the old rules a moment ago.
+    const versions = new Map(agents.map(agent => [agent.agent, agent.version]))
+
+    if ((await rest('/roles')).agents.some(agent => agent.version !== versions.get(agent.agent))) {
+      return applyRolesNow(rest, look)
+    }
+
     host.notify({
       id: UPDATE_NOTICE,
       kind: 'success',
