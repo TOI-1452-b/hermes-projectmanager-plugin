@@ -8,7 +8,9 @@ const source = await readFile(new URL('../pm-hub/desktop/plugin.js', import.meta
 const sdk = `
 export const Badge = 'Badge', Button = 'Button', ConfirmDialog = 'ConfirmDialog', RowButton = 'RowButton', CopyButton = 'CopyButton'
 export const Dialog = 'Dialog', DialogContent = 'DialogContent', DialogHeader = 'DialogHeader', DialogTitle = 'DialogTitle'
-export const Input = 'Input', Textarea = 'Textarea', SearchField = 'SearchField'
+export const Input = 'Input', Textarea = 'Textarea', SearchField = 'SearchField', MessageTextContent = 'MessageTextContent'
+export const Tabs = 'Tabs', TabsList = 'TabsList', TabsTrigger = 'TabsTrigger'
+export const OVERLAY_SURFACE_SELECTOR = '.overlay', isEditableTarget = target => Boolean(target.editable)
 export const DropdownMenu = 'DropdownMenu', DropdownMenuContent = 'DropdownMenuContent'
 export const DropdownMenuItem = 'DropdownMenuItem', DropdownMenuTrigger = 'DropdownMenuTrigger'
 export const SegmentedControl = 'SegmentedControl', Select = 'Select', SelectContent = 'SelectContent'
@@ -25,16 +27,25 @@ export const ROUTES_AREA = 'routes', SIDEBAR_NAV_AREA = 'sidebar.nav', SIDEBAR_N
 export const useQuery = options => { globalThis.query = options; (globalThis.queries ??= []).push(options); return globalThis.answer }
 `
 const runtime = `
-const node = (type, props, key) => typeof type === 'function' ? type(props) : { type, props, key }
+// Each component has its own state, by its name.
+const node = (type, props, key) => {
+  if (typeof type !== 'function') return { type, props, key }
+  const outer = [globalThis.scope, globalThis.slot]
+  globalThis.scope = type.name
+  globalThis.slot = 0
+  try { return type(props) } finally { [globalThis.scope, globalThis.slot] = outer }
+}
 export const jsx = node, jsxs = node, Fragment = 'Fragment'
 `
 // State survives between two renders, in call order.
 const react = `
 export const useState = initial => {
-  const slot = globalThis.slot++
+  const slot = globalThis.scope + globalThis.slot++
   if (!(slot in globalThis.states)) globalThis.states[slot] = initial
   return [globalThis.states[slot], value => (globalThis.states[slot] = value)]
 }
+export const useRef = initial => useState({ current: initial })[0]
+export const useEffect = effect => { globalThis.effect = effect }
 `
 const url = code => `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`
 const { default: plugin } = await import(
@@ -67,7 +78,7 @@ function load({ requests = [], rest, call } = {}) {
   const called = []
   const data = { requests, projects: [{ project: 'alpha', name: 'Alpha' }] }
   globalThis.invalidated = []
-  globalThis.states = []
+  globalThis.states = {}
   globalThis.running = undefined
   globalThis.hostCall = (name, args) => (called.push([name, ...args]), Promise.resolve(call?.(name, ...args)))
   const register = item => {
@@ -360,12 +371,131 @@ const project = changes => ({
   project_manager: 'pm-alpha', chat_session: 's5', start: null, needs_you: 2, ...changes
 })
 
-test('a project line shows name, manager, report, open requests and status', () => {
+const rowsOf = page => all(page, node => node.type === 'tr' && node.props.onClick)
+const names = page => all(page, node => 'data-row' in (node.props ?? {})).map(node => node.props.children)
+const search = (page, text) => all(page, node => node.type === 'SearchField')[0].props.onChange(text)
+const header = (page, label) =>
+  all(page, node => node.type === 'th' && node.props['aria-label'] === label).flatMap(node => all(node, inner => inner.type === 'button'))[0]
+const choose = (page, tab) => all(page, node => node.type === 'Tabs')[0].props.onValueChange(tab)
+
+test('a project line shows name, manager, report, open requests and status, below headers', () => {
   const { projects } = load()
   const page = projects({ projects: [project(), project({ project: 'old', name: 'Old', archived_at: 1 })] })
-  const lines = all(page, node => node.type === 'li').map(line => JSON.stringify(line))
+  assert.deepEqual(all(page, node => node.type === 'th').map(node => node.props['aria-label']),
+    ['Project', 'Project Manager', 'Latest report', 'Open requests', 'Updated', 'Status'])
+  const lines = rowsOf(page).map(line => JSON.stringify(line))
   assert.equal(lines.length, 1)
-  assert.match(lines[0], /Alpha.*pm-alpha.*Half done.*2 need you.*Working/)
+  assert.match(lines[0], /Alpha.*pm-alpha.*Half done.*warn.*2.*5m ago.*Working/)
+})
+
+const fifty = Array.from({ length: 50 }, (_, i) =>
+  project({
+    project: `p${i}`, name: `Project ${i}`, project_manager: `pm-${i % 5}`, report: `Step ${i}`, reported_at: i, created_at: 0,
+    needs_you: i < 3 ? 1 : 0, status: i % 10 === 9 ? 'finished' : i === 4 ? 'planning' : 'working', archived_at: i >= 45 ? 1 : null
+  }))
+
+test('with 50 projects the search narrows the rows and the filter shows its counts', () => {
+  const { projects } = load()
+  const draw = () => projects({ projects: fifty })
+  const filter = () => all(draw(), node => node.type === 'SegmentedControl')[0].props
+  assert.equal(rowsOf(draw()).length, 45)
+  assert.deepEqual(filter().options.map(option => option.label),
+    ['All (45)', 'Working (41)', 'Waiting for you (3)', 'Finished (4)', 'Archived (5)'])
+  for (const [text, found] of [['project 44', 1], ['PM-4', 9], ['step 12', 1], ['finished', 4], ['planning', 1], ['nothing', 0], ['', 45]]) {
+    search(draw(), text)
+    assert.equal(rowsOf(draw()).length, found, text)
+  }
+  for (const [id, found] of [['working', 41], ['waiting', 3], ['finished', 4], ['archived', 5]]) {
+    filter().onChange(id)
+    assert.equal(rowsOf(draw()).length, found, id)
+  }
+  search(draw(), 'zzz')
+  assert.match(JSON.stringify(draw()), /No project matches your search/)
+})
+
+test('open requests come first, then the last update, and a header changes the order', () => {
+  const { projects } = load({ requests: [row(1, { project: 'p7', status: 'done', closed_at: 99 })] })
+  const draw = () => projects({ projects: fifty })
+  assert.deepEqual(names(draw()).slice(0, 5), ['Project 2', 'Project 1', 'Project 0', 'Project 7', 'Project 44'])
+  header(draw(), 'Project').props.onClick()
+  assert.deepEqual(names(draw()).slice(0, 3), ['Project 0', 'Project 1', 'Project 2'])
+  header(draw(), 'Project').props.onClick()
+  assert.equal(names(draw())[0], 'Project 44')
+  assert.equal(all(draw(), node => node.props?.['aria-sort'] === 'descending').length, 1)
+  header(draw(), 'Project').props.onClick()
+  assert.equal(names(draw())[0], 'Project 2')
+  header(draw(), 'Updated').props.onClick()
+  assert.equal(names(draw())[0], 'Project 7')
+})
+
+test('the list shows no folder path, only the name at its end', () => {
+  const { projects } = load()
+  for (const [report, shown] of [
+    ['Saved in /opt/data/workspace/company/projects/a/plan.md.', 'Saved in plan.md.'],
+    ['See `~/work/b.md` and C:\\Users\\me\\c.txt', 'See `b.md` and c.txt'],
+    ['Draft: docs/plan.md, folder /opt/data/x/', 'Draft: plan.md, folder x'],
+    ['Path:/opt/a/b.md (reports/2026/q1)', 'Path:b.md (q1)'],
+    ['file:///opt/a/b.md', 'b.md'],
+    ['Yes and/or no, 24/7, 26/12/2026, https://example.com/a/b.html', 'Yes and/or no, 24/7, 26/12/2026, https://example.com/a/b.html']
+  ]) {
+    const page = projects({ projects: [project({ report })] })
+    const cells = all(page, node => node.type === 'td').filter(node => node.props.title === shown)
+    assert.equal(cells.length, 1, `${report} -> ${shown}`)
+    assert.equal(cells[0].props.children, shown)
+  }
+})
+
+test('the search outlives a look at one project, and the whole row opens it', () => {
+  const { projects } = load()
+  const draw = () => projects({ projects: fifty, brief: 'B', files: [], folder: '/f' })
+  search(draw(), 'project 44')
+  rowsOf(draw())[0].props.onClick()
+  assert.match(JSON.stringify(draw()), /All projects.*Project 44/)
+  button(draw(), 'All projects')[0].props.onClick()
+  assert.deepEqual(names(draw()), ['Project 44'])
+})
+
+test('the arrow keys move between the rows, and / goes to the search bar', () => {
+  const { projects } = load()
+  const page = projects({ projects: fifty })
+  const buttons = all(page, node => 'data-row' in (node.props ?? {}))
+  assert.deepEqual(buttons.map(node => node.props.tabIndex).filter(index => index === 0).length, 1)
+  const focused = []
+  const elements = buttons.map((_, i) => ({ focus: () => focused.push(i), closest: () => ({ querySelectorAll: () => elements }) }))
+  const press = (from, key) => from.props.onKeyDown({ key, preventDefault: () => undefined, currentTarget: elements[buttons.indexOf(from)] ?? elements.outside })
+  elements.outside = { closest: () => ({ querySelectorAll: () => elements }) }
+  press(buttons[3], 'ArrowDown')
+  press(buttons[3], 'ArrowUp')
+  press(buttons[0], 'ArrowUp')
+  press(all(page, node => node.type === 'SearchField')[0], 'ArrowDown')
+  press(buttons[3], 'a')
+  assert.deepEqual(focused, [4, 2, 0, 0])
+
+  let listener
+  let overlay = null
+  globalThis.window = { addEventListener: (_, listen) => (listener = listen), removeEventListener: () => (listener = null) }
+  globalThis.document = { querySelector: () => overlay }
+  let count = 0
+  all(page, node => node.type === 'SearchField')[0].props.inputRef.current = { offsetParent: {}, focus: () => (count += 1) }
+  const stop = globalThis.effect()
+  const type = event => listener({ key: '/', target: {}, preventDefault: () => undefined, ...event })
+  type()
+  assert.equal(count, 1)
+  type({ target: { editable: true } })
+  type({ metaKey: true })
+  type({ key: 'a' })
+  overlay = {}
+  type()
+  assert.equal(count, 1)
+  stop()
+  assert.equal(listener, null)
+  delete globalThis.window
+  delete globalThis.document
+})
+
+test('without projects the page says what to do', () => {
+  const { projects } = load()
+  assert.match(JSON.stringify(projects({ ceo: { agent: 'ceo', chat_session: 's1' } })), /No projects yet.*"Tell the CEO what you want to achieve/)
 })
 
 test('without a CEO the page offers to create one, and otherwise to talk to it', async () => {
@@ -376,14 +506,73 @@ test('without a CEO the page offers to create one, and otherwise to talk to it',
   assert.deepEqual(called, [['openSession', 's1', { profile: 'ceo' }]])
 })
 
-test('a project page shows its own requests, brief and files', async () => {
-  const requests = [row(1), row(2, { project: 'beta' })]
-  const { projects } = load({ requests })
-  const answer = { projects: [project()], brief: 'THE BRIEF', files: [{ path: 'a/b.md', size: 2048, changed_at: 0 }], folder: '/f' }
-  all(projects(answer), node => node.type === 'RowButton')[0].props.onClick()
-  const drawn = JSON.stringify(projects(answer))
-  assert.match(drawn, /Subject 1.*THE BRIEF.*a\/b\.md.*2 KB/)
-  assert.doesNotMatch(drawn, /Subject 2/)
+test('a project page has tabs for its overview, requests, files and brief', async () => {
+  const requests = [row(1), row(2, { project: 'beta' }), row(3, { status: 'done', decision: 'denied', kind: 'information' })]
+  const { called, projects } = load({ requests })
+  const answer = { projects: [project()], brief: '# Goal\n<img src=x> **bold**', files: [{ path: 'a/b.md', size: 2048, changed_at: 0 }], folder: '/f' }
+  const draw = () => projects(answer)
+  rowsOf(draw())[0].props.onClick()
+  assert.match(JSON.stringify(draw()), /Half done.*5m ago.*Open requests: 2.*Files: 1.*works in \/f/)
+  assert.doesNotMatch(JSON.stringify(draw()), /Subject 1/)
+
+  choose(draw(), 'requests')
+  assert.deepEqual(all(draw(), node => node.type === 'th').map(node => node.props['aria-label']),
+    ['Priority', 'Subject', 'Kind', 'Decision', 'Age', 'Status', 'Actions'])
+  assert.deepEqual(names(draw()), ['Subject 1', 'Subject 3'])
+  assert.equal(button(draw(), 'Approve').length, 1)
+  search(draw(), 'denied')
+  assert.deepEqual(names(draw()), ['Subject 3'])
+  rowsOf(draw())[0].props.onClick()
+  await settled()
+  assert.deepEqual(called.at(-1), ['openSession', 's3', { profile: 'agent-a' }])
+
+  choose(draw(), 'brief')
+  const [brief] = all(draw(), node => node.type === 'MessageTextContent')
+  assert.equal(brief.props.text, '# Goal\n<\u2060img src=x> **bold**') // no tag is left for Hermes to read as HTML
+  assert.equal(brief.props.previewOnly, true)
+})
+
+test('a request can be approved in the table of its project', async () => {
+  const saved = []
+  const requests = [row(1)]
+  const { projects } = load({ requests, rest: async (path, options) => (options && saved.push([path, options.body]), { request: row(1, { delivery: {} }), requests }) })
+  const draw = () => projects({ projects: [project()], files: [] })
+  rowsOf(draw())[0].props.onClick()
+  choose(draw(), 'requests')
+  let stopped = 0
+  const cell = all(draw(), node => node.type === 'td' && button(node, 'Approve').length)[0]
+  cell.props.onClick({ stopPropagation: () => (stopped += 1) })
+  assert.equal(stopped, 1) // the click must not open the chat too
+  button(draw(), 'Approve')[0].props.onClick()
+  all(draw(), node => node.type === 'ConfirmDialog')[0].props.onConfirm()
+  await settled()
+  assert.deepEqual(saved, [['/requests/1/answer', { decision: 'approved' }]])
+})
+
+test('100 files can be searched, sorted, opened and downloaded', async () => {
+  const files = Array.from({ length: 100 }, (_, i) => ({ path: `docs/note ${i}.${i % 2 ? 'md' : 'csv'}`, size: (i * 37) % 100, changed_at: 100 - i }))
+  const asked = []
+  const { projects } = load({ rest: async path => (asked.push(path), { name: 'n', text: 'TEXT', requests: [] }) })
+  const draw = () => projects({ projects: [project()], files, more: true })
+  rowsOf(draw())[0].props.onClick()
+  assert.match(JSON.stringify(draw()), /Files: 100 or more/)
+  choose(draw(), 'files')
+  assert.equal(names(draw()).length, 100)
+  assert.match(JSON.stringify(draw()), /Only the first files are shown/)
+  search(draw(), 'CSV')
+  assert.equal(names(draw()).length, 50)
+  search(draw(), '')
+  for (const [label, first] of [['Name', 'docs/note 0.csv'], ['Size', 'docs/note 27.md'], ['Changed', 'docs/note 0.csv']]) {
+    header(draw(), label).props.onClick()
+    assert.equal(names(draw())[0], first, label)
+  }
+  header(draw(), 'Changed').props.onClick()
+  assert.equal(names(draw())[0], 'docs/note 99.md')
+  rowsOf(draw())[0].props.onClick()
+  await settled()
+  assert.ok(asked.includes('/projects/alpha/file?path=docs%2Fnote%2099.md'))
+  assert.match(JSON.stringify(draw()), /TEXT/)
+  assert.equal(button(draw(), 'Download').length, 100)
 })
 
 const locked = { connected: false, provider: null, checked_at: null }
@@ -570,7 +759,7 @@ test('the project page lists the open folders, and Revoke closes one', async () 
     globalThis.answer = { data: { requests: [], projects: [project], ceo: null, setup: null, folder: '/a', brief: 'B', files: [], grants } }
     return shown.get('projects').render()
   }
-  all(draw([]), node => node.type === 'RowButton')[0].props.onClick()
+  rowsOf(draw([]))[0].props.onClick()
   assert.match(JSON.stringify(draw([])), /cannot read or write any other folder/)
   const page = draw([
     { request: 7, folder: '/b', mode: 'read', ends_at: null },
