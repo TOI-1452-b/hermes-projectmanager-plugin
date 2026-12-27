@@ -4,10 +4,10 @@
 The plugin never sees the token: neither command prints it, and neither prints a secret's value.
 """
 
-import os
 import platform
 import re
 import shlex
+from pathlib import Path
 
 NAMES = {"onepassword": "1Password", "bitwarden": "Bitwarden"}
 
@@ -52,18 +52,16 @@ def _said(output: str) -> str:
     return " ".join(line for line in lines if line)[:_DETAIL_LIMIT]
 
 
-def install_op() -> str | None:
-    """The command that puts 1Password's tool into the personal programs folder, when Hermes looks there.
+def install_op(home: Path) -> str | None:
+    """The command that puts 1Password's tool next to our data and tells Hermes where it is.
 
-    In a container that folder is on the volume with Hermes' data, so the tool is still there after a redeploy.
-    None on a computer where the owner installs programs the usual way.
+    Not into a folder on PATH: in a container those can be outside the volume, and a redeploy empties them.
+    None where 1Password has no such file for this computer. The owner then installs the tool the usual way.
     """
     machine = _OP_MACHINES.get(platform.machine())
-    # From PATH, not from the home folder: in a container a named agent can run with a home folder of its own.
-    folder = next((entry for entry in os.environ.get("PATH", "").split(os.pathsep)
-                   if entry.endswith("/.local/bin")), None)
-    if platform.system() != "Linux" or machine is None or folder is None:
+    if platform.system() != "Linux" or machine is None:
         return None
     address = f"https://cache.agilebits.com/dist/1P/op2/pkg/v{_OP_VERSION}/op_linux_{machine}_v{_OP_VERSION}.zip"
+    op = shlex.quote(str(home / "plugin-data" / "pm-hub" / "bin" / "op"))
     return (f'cd "$(mktemp -d)" && curl -fsSLo op.zip {address} && python3 -m zipfile -e op.zip . '
-            f"&& install -D -m 755 op {shlex.quote(folder + '/op')} && op --version")
+            f"&& install -D -m 755 op {op} && hermes -p default config set secrets.onepassword.binary_path {op}")

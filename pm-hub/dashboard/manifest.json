@@ -2,6 +2,6 @@
   "name": "pm-hub",
   "label": "Pm-ai-hub",
   "description": "Project management for Hermes agents",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "api": "plugin_api.py"
 }

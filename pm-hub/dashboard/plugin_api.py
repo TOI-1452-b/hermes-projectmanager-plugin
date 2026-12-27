@@ -197,7 +197,7 @@ class Backend:
 
         @router.get("/vault")
         def vault_state() -> dict:
-            return {**store.vault(database()), "install_op": vault.install_op()}
+            return {**store.vault(database()), "install_op": vault.install_op(home())}
 
         @router.post("/vault/check")
         def vault_check(body: VaultCheck) -> dict:

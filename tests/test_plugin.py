@@ -78,16 +78,18 @@ class VaultTest(unittest.TestCase):
         # The Webapp folds the reply to every text that starts like this (AGENT_MESSAGE_RE).
         self.assertNotRegex(registry.store.VAULT_MESSAGE, r"(?i)^\W*message from")
 
-    def test_the_install_command_is_only_for_a_container(self):
+    def test_the_install_command_survives_a_redeploy(self):
         vault = registry.vault
-        with patch.object(vault.platform, "system", return_value="Linux"), \
-                patch.object(vault.platform, "machine", return_value="x86_64"):
-            # A named agent's home folder is another one. The line must stay the same.
-            with patch.dict(vault.os.environ, PATH="/bin:/data dir/.local/bin", HOME="/data dir/profiles/ceo/home"):
-                self.assertIn("_amd64_", vault.install_op())
-                self.assertIn("'/data dir/.local/bin/op'", vault.install_op())
-            with patch.dict(vault.os.environ, PATH="/bin"):
-                self.assertIsNone(vault.install_op())
+        with patch.object(vault.platform, "machine", return_value="x86_64"):
+            with patch.object(vault.platform, "system", return_value="Linux"):
+                line = vault.install_op(Path("/data dir"))
+                self.assertIn("_amd64_", line)
+                # Both in Hermes' own folder and known to Hermes, so PATH does not matter.
+                op = "'/data dir/plugin-data/pm-hub/bin/op'"
+                self.assertIn(f"install -D -m 755 op {op}", line)
+                self.assertTrue(line.endswith(f"config set secrets.onepassword.binary_path {op}"))
+            with patch.object(vault.platform, "system", return_value="Darwin"):
+                self.assertIsNone(vault.install_op(Path("/data dir")))
 
 
 class StoreTest(unittest.TestCase):

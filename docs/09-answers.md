@@ -23,7 +23,7 @@ Only the result is saved, in the table `vault`: which vault, passed or not, and 
 
 ## Can `op` be installed without touching the image?
 
-Yes. Hermes does not install it, but in the container it looks for programs in `.local/bin` in its data folder, and that folder is on the volume. So the owner installs `op` there with one command from our window, and it is still there after a redeploy. The token and the settings are on the same volume. `bws` is fetched again by Hermes if it is ever missing.
+Yes, when it is on the volume. Hermes does not install it and looks for it on `PATH` or at `secrets.onepassword.binary_path`. The folders on `PATH` can be outside the volume, and a redeploy empties those. So our window's command puts `op` into `plugin-data/pm-hub/bin` in Hermes' data folder and sets `binary_path`. The token and the settings are on the same volume. `bws` is fetched again by Hermes if it is ever missing.
 
 The window shows this command only when Hermes really looks in that folder. Otherwise it points to 1Password's own instructions.
 
