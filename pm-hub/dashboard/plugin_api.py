@@ -151,16 +151,17 @@ class Backend:
 
         @router.get("/projects")
         def project_list() -> dict:
-            path = database()
+            # Asking Hermes for the home takes about 0.1 seconds, so not once per project.
+            path, root = database(), home()
             agents = {row["agent"]: row for row in store.list_agents(path)}
             ceo = next((row for row in agents.values() if row["role"] == "ceo"), None)
             setup = next((row for row in store.list_setups(path) if row["request"] is None), None)
             return {
                 "vault": store.vault(path),
-                "ceo": ceo and {**ceo, "start": _first_message(home(), ceo)},
+                "ceo": ceo and {**ceo, "start": _first_message(root, ceo)},
                 "setup": setup and setup_state(setup),
                 "projects": [{**row, "start": row["project_manager"] and
-                              _first_message(home(), agents[row["project_manager"]], row)}
+                              _first_message(root, agents[row["project_manager"]], row)}
                              for row in store.list_projects(path)],
             }
 
