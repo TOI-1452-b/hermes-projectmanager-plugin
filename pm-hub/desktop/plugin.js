@@ -22,7 +22,10 @@ import {
   formatAgo,
   host,
   Input,
+  isEditableTarget,
   Loader,
+  MessageTextContent,
+  OVERLAY_SURFACE_SELECTOR,
   queryClient,
   ROUTES_AREA,
   RowButton,
@@ -35,10 +38,13 @@ import {
   SelectValue,
   SIDEBAR_NAV_AREA,
   SIDEBAR_NAV_PREFS_AREA,
+  Tabs,
+  TabsList,
+  TabsTrigger,
   Textarea,
   useQuery
 } from '@hermes/plugin-sdk'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
 
 const PATH = '/pm-hub'
@@ -334,8 +340,12 @@ const CONFIRM = {
   denied: { label: 'Deny', title: 'Deny this request?' }
 }
 
-/** The lines, with everything the owner can do on them. */
-function RequestList({ refresh, requests, rest }) {
+function RequestLines({ requests, ...actions }) {
+  return jsx('ul', { children: requests.map(request => jsx(RequestLine, { ...actions, request }, request.id)) })
+}
+
+/** The requests, as lines or as another `View`, with everything the owner can do on them. */
+function RequestList({ refresh, requests, rest, View = RequestLines }) {
   const [asked, setAsked] = useState(null)
   const [comment, setComment] = useState('')
   const [lastDay, setLastDay] = useState('')
@@ -413,20 +423,12 @@ function RequestList({ refresh, requests, rest }) {
 
   return jsxs(Fragment, {
     children: [
-      jsx('ul', {
-        children: requests.map(request =>
-          jsx(
-            RequestLine,
-            {
-              onAsk: ask,
-              onPriority: (row, priority) =>
-                attempt(() => post(rest, `/requests/${row.id}/priority`, { priority })).then(refresh),
-              onSendAgain: row => send(row).then(refresh),
-              request
-            },
-            request.id
-          )
-        )
+      jsx(View, {
+        onAsk: ask,
+        onPriority: (row, priority) =>
+          attempt(() => post(rest, `/requests/${row.id}/priority`, { priority })).then(refresh),
+        onSendAgain: row => send(row).then(refresh),
+        requests
       }),
       asked
         ? jsx(ConfirmDialog, {
@@ -779,6 +781,202 @@ async function startAgent(rest, start) {
   return session
 }
 
+// --- searchable tables ------------------------------------------------------------------------------
+
+// Hermes' stylesheet has only the classes Hermes uses itself, so what it lacks is here. A narrow table hides its
+// less important columns: `hide` is the width in rem below which a column goes.
+const TABLE_CSS = `
+.pm-hub-table { container-type: inline-size; min-height: 12rem; scroll-padding-top: 2.5rem; }
+.pm-hub-table table { table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+.pm-hub-table th { position: sticky; top: 0; z-index: 1; background: var(--ui-bg-editor); }
+.pm-hub-table tbody tr { cursor: pointer; }
+.pm-hub-table tbody tr:hover, .pm-hub-table tbody tr:focus-within { background: var(--ui-row-hover-background); }
+.pm-hub-table tbody tr:has([data-row]:focus-visible) { outline: 1px solid var(--ui-accent); outline-offset: -1px; }
+.pm-hub-table [data-row] { outline: none; }
+${[60, 56, 48, 36].map(rem => `@container (width < ${rem}rem) { .pm-hub-hide-${rem} { display: none; } }`).join('\n')}
+`
+
+const NO_VIEW = { search: '', sort: null }
+
+const compare = (a, b) =>
+  typeof a === 'string' ? a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }) : a - b
+
+/** The rows in the order of a clicked header, or as they came. */
+function sorted(rows, columns, sort) {
+  const value = columns.find(column => column.id === sort?.id)?.sort
+
+  return value ? [...rows].sort((a, b) => compare(value(a), value(b)) * (sort.down ? -1 : 1)) : rows
+}
+
+/** The next click on a header: its first direction, the other one, then the default order again. */
+function nextSort({ down = false, id }, sort) {
+  if (sort?.id !== id) {
+    return { id, down }
+  }
+
+  return sort.down === down ? { id, down: !down } : null
+}
+
+/** "/" puts the cursor into the search bar, unless somebody types or a window is open. */
+function useSlash(input) {
+  useEffect(() => {
+    const focus = event => {
+      if (
+        event.key !== '/' ||
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        isEditableTarget(event.target) ||
+        document.querySelector(OVERLAY_SURFACE_SELECTOR) ||
+        !input.current?.offsetParent
+      ) {
+        return
+      }
+
+      event.preventDefault()
+      input.current.focus()
+    }
+
+    window.addEventListener('keydown', focus)
+
+    return () => window.removeEventListener('keydown', focus)
+  }, [input])
+}
+
+const ARROWS = { ArrowDown: 1, ArrowUp: -1 }
+
+/** From a row to the next one, or from the search bar to the first one. */
+function onArrow(event) {
+  const step = ARROWS[event.key]
+
+  if (step) {
+    const rows = [...event.currentTarget.closest('.pm-hub-search').querySelectorAll('[data-row]')]
+
+    event.preventDefault()
+    rows[Math.max(rows.indexOf(event.currentTarget) + step, 0)]?.focus()
+  }
+}
+
+/** A search bar above a table that scrolls by itself, below a header row that stays.
+ *
+ *  A column has: id, label, cell(row), and as needed width, sort(row), down (the first click sorts downwards),
+ *  hide, title(row), `opens` for the one whose text opens the row, `own` when its buttons are not the row's, and
+ *  `bare` when the header shows no label.
+ *  `kept` is a state of the page, for a search that must outlive this table. */
+function SearchTable({ children, columns, empty, kept, keyOf, label, noMatch, onOpen, rows, words }) {
+  const own = useState(NO_VIEW)
+  const [view, setView] = kept || own
+  const [current, setCurrent] = useState(null)
+  const input = useRef(null)
+  const wanted = view.search.trim().toLowerCase()
+  const shown = sorted(rows.filter(row => words(row).join('\n').toLowerCase().includes(wanted)), columns, view.sort)
+  // The tab key stops at one row only. The arrow keys go on from there.
+  const stop = shown.some(row => keyOf(row) === current) ? current : shown.length ? keyOf(shown[0]) : null
+  const hidden = column => (column.hide ? ` pm-hub-hide-${column.hide}` : '')
+
+  useSlash(input)
+
+  const head = column => {
+    const sort = view.sort?.id === column.id ? view.sort : null
+
+    return jsx(
+      'th',
+      {
+        'aria-label': column.label,
+        'aria-sort': sort ? (sort.down ? 'descending' : 'ascending') : undefined,
+        className: `${CELL} font-medium${hidden(column)}`,
+        scope: 'col',
+        style: { width: column.width },
+        children: column.sort
+          ? jsxs('button', {
+              className: 'text-left font-medium',
+              onClick: () => setView({ ...view, sort: nextSort(column, view.sort) }),
+              type: 'button',
+              children: [column.label, sort ? (sort.down ? ' ↓' : ' ↑') : '']
+            })
+          : column.bare
+            ? null
+            : column.label
+      },
+      column.id
+    )
+  }
+
+  const cell = (row, column) =>
+    jsx(
+      'td',
+      {
+        className: `${CELL}${column.own ? '' : ' truncate'}${column.opens ? ' font-medium' : ' text-(--ui-text-secondary)'}${hidden(column)}`,
+        onClick: column.own ? event => event.stopPropagation() : undefined,
+        title: column.title?.(row),
+        children: column.opens
+          ? // The click goes on to the row, so that the row opens once.
+            jsx(RowButton, {
+              className: 'block w-full truncate text-left',
+              'data-row': true,
+              onFocus: () => setCurrent(keyOf(row)),
+              onKeyDown: onArrow,
+              tabIndex: keyOf(row) === stop ? 0 : -1,
+              children: column.cell(row)
+            })
+          : column.cell(row)
+      },
+      column.id
+    )
+
+  return jsxs('div', {
+    className: 'pm-hub-search flex min-h-0 flex-1 flex-col gap-3',
+    children: [
+      jsx('style', { children: TABLE_CSS }),
+      jsxs('div', {
+        className: 'flex shrink-0 flex-wrap items-center gap-3',
+        children: [
+          jsx(SearchField, {
+            'aria-label': label,
+            containerClassName: 'w-full max-w-sm',
+            escapeClears: true,
+            inputRef: input,
+            onChange: search => setView({ ...view, search }),
+            onKeyDown: event => event.key === 'ArrowDown' && onArrow(event),
+            placeholder: `${label} ( / )`,
+            value: view.search,
+            variant: 'box'
+          }),
+          children
+        ]
+      }),
+      shown.length
+        ? jsx('div', {
+            className: 'pm-hub-table flex-1 overflow-auto',
+            children: jsxs('table', {
+              className: 'w-full text-sm',
+              children: [
+                jsx('thead', {
+                  className: 'text-xs text-(--ui-text-tertiary)',
+                  children: jsx('tr', { children: columns.map(head) })
+                }),
+                jsx('tbody', {
+                  children: shown.map(row =>
+                    jsx(
+                      'tr',
+                      { onClick: () => onOpen(row), children: columns.map(column => cell(row, column)) },
+                      keyOf(row)
+                    )
+                  )
+                })
+              ]
+            })
+          })
+        : wanted && rows.length
+          ? jsx(EmptyState, { title: noMatch })
+          : empty
+    ]
+  })
+}
+
+const exactTime = time => fmtDateTime.format(new Date(time))
+
 // --- Company Projects ------------------------------------------------------------------------------
 
 const PROJECT_STATUS = { planning: 'Planning', working: 'Working', finished: 'Finished' }
@@ -831,68 +1029,249 @@ function CeoBar({ busy, ceo, onCreate, onStart, setup }) {
   })
 }
 
-function ProjectLine({ onOpen, project }) {
-  return jsx('li', {
-    className: 'border-b border-(--ui-stroke-secondary) text-sm',
-    children: jsxs(RowButton, {
-      className: 'flex min-h-10 w-full items-center gap-3 px-2 py-1.5 text-left',
-      onClick: () => onOpen(project.project),
-      children: [
-        jsx('span', { className: 'w-44 shrink-0 truncate font-medium', children: project.name }),
-        jsx('span', {
-          className: 'w-36 shrink-0 truncate text-(--ui-text-secondary)',
-          children: project.project_manager || 'No Project Manager'
-        }),
-        jsx('span', {
-          className: 'min-w-0 flex-1 truncate text-(--ui-text-secondary)',
-          title: project.report || undefined,
-          children: project.report || 'No report yet'
-        }),
-        project.needs_you
-          ? jsx(Badge, { className: 'shrink-0', variant: 'warn', children: `${project.needs_you} need${project.needs_you === 1 ? 's' : ''} you` })
-          : null,
-        jsx(Badge, {
-          className: 'shrink-0',
-          variant: PROJECT_BADGE[project.status],
-          children: PROJECT_STATUS[project.status]
-        })
-      ]
+const isPath = (text, parts) =>
+  /^(file:|~?\.{0,2}[\\/]|[a-z]:[\\/])/i.test(text) ||
+  /\.[a-z]\w{0,5}[.!?]*$/i.test(parts.at(-1)) ||
+  (parts.length > 1 && /[\\/]$/.test(text)) ||
+  (parts.length > 2 && !parts.every(part => /^\d+[.!?]*$/.test(part)))
+
+/** A text for the list: a path becomes the name at its end. Web addresses, "and/or" and dates stay. */
+function withoutPaths(text) {
+  return text.replace(/\w+:\/\/\S+|(?:\b[a-z]:)?[^\s"'`()[\]<>,;:|]*[\\/][^\s"'`()[\]<>,;|]*/gi, found => {
+    const parts = found.split(/[\\/]+/).filter(Boolean)
+
+    return parts.length && !/^(?!file:)\w+:\/\//i.test(found) && isPath(found, parts) ? parts.at(-1) : found
+  })
+}
+
+const PROJECT_FILTER = {
+  all: { label: 'All', none: 'No projects yet', has: row => !row.archived_at },
+  working: { label: 'Working', none: 'No project is being worked on', has: row => !row.archived_at && row.status !== 'finished' },
+  waiting: { label: 'Waiting for you', none: 'Nothing is waiting for you', has: row => !row.archived_at && row.needs_you > 0 },
+  finished: { label: 'Finished', none: 'No finished projects', has: row => !row.archived_at && row.status === 'finished' },
+  archived: { label: 'Archived', none: 'No archived projects', has: row => Boolean(row.archived_at) }
+}
+
+const statusOf = project => (project.archived_at ? 'Archived' : PROJECT_STATUS[project.status])
+
+const PROJECT_COLUMNS = [
+  { id: 'name', label: 'Project', opens: true, cell: row => row.name, title: row => row.name, sort: row => row.name },
+  {
+    id: 'manager',
+    label: 'Project Manager',
+    width: '9.5rem',
+    hide: 48,
+    cell: row => row.project_manager || 'None',
+    title: row => row.project_manager || undefined,
+    sort: row => row.project_manager || ''
+  },
+  {
+    id: 'report',
+    label: 'Latest report',
+    width: '30%',
+    hide: 36,
+    cell: row => row.shortReport || 'No report yet',
+    title: row => row.shortReport || undefined,
+    sort: row => row.shortReport
+  },
+  {
+    id: 'open',
+    label: 'Open requests',
+    width: '7.5rem',
+    down: true,
+    cell: row => (row.needs_you ? jsx(Badge, { variant: 'warn', children: row.needs_you }) : '0'),
+    sort: row => row.needs_you
+  },
+  {
+    id: 'updated',
+    label: 'Updated',
+    width: '6rem',
+    down: true,
+    hide: 56,
+    cell: row => formatAgo(row.updated_at, AGO),
+    title: row => exactTime(row.updated_at),
+    sort: row => row.updated_at
+  },
+  {
+    id: 'status',
+    label: 'Status',
+    width: '6rem',
+    cell: row => jsx(Badge, { variant: row.archived_at ? 'muted' : PROJECT_BADGE[row.status], children: statusOf(row) }),
+    sort: statusOf
+  }
+]
+
+/** What the list shows. No time of the last change is saved, so it is the latest one the page knows of: a report,
+ *  a request and its answer, the archiving or the start. */
+function projectRows(projects, requests) {
+  const times = {}
+
+  for (const { answered_at: answered, closed_at: closed, created_at: created, project } of requests) {
+    times[project] = Math.max(times[project] || 0, created || 0, answered || 0, closed || 0)
+  }
+
+  return projects
+    .map(row => ({
+      ...row,
+      shortReport: withoutPaths(row.report || ''),
+      updated_at: Math.max(times[row.project] || 0, row.created_at || 0, row.reported_at || 0, row.archived_at || 0)
+    }))
+    .sort((a, b) => (b.needs_you > 0) - (a.needs_you > 0) || b.updated_at - a.updated_at)
+}
+
+function ProjectList({ filter, hasCeo, kept, onFilter, onOpen, projects, requests }) {
+  const rows = projectRows(projects, requests)
+  const first = hasCeo
+    ? 'Tell the CEO what you want to achieve.'
+    : 'Create the CEO first. Then tell the CEO what you want to achieve.'
+
+  if (!rows.length) {
+    return jsx(EmptyState, { title: 'No projects yet', description: first })
+  }
+
+  return jsx(SearchTable, {
+    columns: PROJECT_COLUMNS,
+    empty: jsx(EmptyState, { title: PROJECT_FILTER[filter].none, description: filter === 'all' ? first : undefined }),
+    kept,
+    keyOf: row => row.project,
+    label: 'Search projects',
+    noMatch: 'No project matches your search',
+    onOpen: row => onOpen(row.project),
+    rows: rows.filter(PROJECT_FILTER[filter].has),
+    words: row => [row.name, row.project_manager || '', row.shortReport, statusOf(row)],
+    children: jsx('div', {
+      className: 'max-w-full overflow-x-auto',
+      children: jsx(SegmentedControl, {
+        onChange: onFilter,
+        options: Object.entries(PROJECT_FILTER).map(([id, { has, label }]) => ({ id, label: `${label} (${rows.filter(has).length})` })),
+        sizing: 'content',
+        value: filter
+      })
     })
   })
 }
 
+/** The requests of one project. The order is the one of the CEO Inbox. */
+function RequestTable({ requests, ...actions }) {
+  const decision = request => DECISION[request.decision] || ''
+  const columns = [
+    {
+      id: 'priority',
+      label: 'Priority',
+      width: '5.5rem',
+      own: true,
+      cell: request => jsx(PriorityMenu, { onChange: actions.onPriority, request })
+    },
+    {
+      id: 'subject',
+      label: 'Subject',
+      opens: true,
+      cell: request => request.subject,
+      title: request => `${request.subject}\n\n${request.body}`
+    },
+    { id: 'kind', label: 'Kind', width: '7rem', hide: 60, cell: request => KIND[request.kind] },
+    { id: 'decision', label: 'Decision', width: '9.5rem', hide: 56, cell: decision },
+    {
+      id: 'age',
+      label: 'Age',
+      width: '5.5rem',
+      hide: 48,
+      cell: request => formatAgo(request.created_at, AGO),
+      title: request => exactTime(request.created_at)
+    },
+    {
+      id: 'status',
+      label: 'Status',
+      width: '7rem',
+      hide: 36,
+      cell: request => jsx(Badge, { variant: STATUS_BADGE[request.status], children: STATUS[request.status] })
+    },
+    {
+      id: 'actions',
+      label: 'Actions',
+      width: '9rem',
+      bare: true,
+      own: true,
+      cell: request =>
+        jsx('div', { className: 'flex justify-end gap-1', children: jsx(RequestActions, { ...actions, request }) })
+    }
+  ]
+
+  return jsx(SearchTable, {
+    columns,
+    empty: quiet('No requests yet.'),
+    keyOf: request => request.id,
+    label: 'Search requests',
+    noMatch: 'No request matches your search',
+    onOpen: request => attempt(() => openChat(request)),
+    rows: requests,
+    words: request => [
+      request.subject,
+      PRIORITY[request.priority],
+      KIND[request.kind],
+      decision(request),
+      STATUS[request.status]
+    ]
+  })
+}
+
+const fileType = path => /[^/.][^/]*\.([^./]+)$/.exec(path)?.[1].toUpperCase() || 'File'
+
 function ProjectFiles({ files, more, onOpen, onSave }) {
-  if (!files.length) {
-    return quiet('No files yet.')
-  }
+  const columns = [
+    { id: 'name', label: 'Name', opens: true, cell: file => file.path, title: file => file.path, sort: file => file.path },
+    { id: 'type', label: 'Type', width: '5.5rem', hide: 48, cell: file => fileType(file.path) },
+    { id: 'size', label: 'Size', width: '5.5rem', down: true, cell: file => fileSize(file.size), sort: file => file.size },
+    {
+      id: 'changed',
+      label: 'Changed',
+      width: '6.5rem',
+      down: true,
+      hide: 36,
+      cell: file => formatAgo(file.changed_at, AGO),
+      title: file => exactTime(file.changed_at),
+      sort: file => file.changed_at
+    },
+    {
+      id: 'download',
+      label: 'Download',
+      width: '7rem',
+      own: true,
+      cell: file =>
+        jsx(Button, {
+          'aria-label': `Download ${file.path}`,
+          onClick: () => onSave(file.path),
+          size: 'xs',
+          variant: 'secondary',
+          children: 'Download'
+        })
+    }
+  ]
 
   return jsxs(Fragment, {
     children: [
-      jsx('ul', {
-        children: files.map(file =>
-          jsxs(
-            'li',
-            {
-              className: 'flex items-center gap-3 border-b border-(--ui-stroke-secondary) py-1 text-sm',
-              children: [
-                jsx(RowButton, {
-                  className: 'min-w-0 flex-1 truncate text-left',
-                  onClick: () => onOpen(file.path),
-                  children: file.path
-                }),
-                jsx('span', {
-                  className: 'shrink-0 text-xs text-(--ui-text-tertiary)',
-                  children: `${fileSize(file.size)} · ${formatAgo(file.changed_at, AGO)}`
-                }),
-                jsx(Button, { onClick: () => onSave(file.path), size: 'xs', variant: 'secondary', children: 'Download' })
-              ]
-            },
-            file.path
-          )
-        )
+      jsx(SearchTable, {
+        columns,
+        empty: quiet('No files yet.'),
+        keyOf: file => file.path,
+        label: 'Search files',
+        noMatch: 'No file matches your search',
+        onOpen: file => onOpen(file.path),
+        rows: files,
+        words: file => [file.path, fileType(file.path)]
       }),
       more ? quiet('Only the first files are shown.') : null
     ]
+  })
+}
+
+/** The brief as Hermes shows a chat message, but without pictures and with links only to public web pages. */
+function Brief({ text }) {
+  return jsx('div', {
+    className: 'max-w-3xl text-sm',
+    'data-selectable-text': 'true',
+    // Hermes would read tags in the text as HTML. A word joiner after each "<" keeps them plain, visible text.
+    children: jsx(MessageTextContent, { media: false, previewOnly: true, text: text.replaceAll('<', '<\u2060') })
   })
 }
 
@@ -927,7 +1306,10 @@ function Grants({ grants, onRevoke }) {
   })
 }
 
+const PROJECT_TABS = { overview: 'Overview', requests: 'Requests', files: 'Files', brief: 'Brief' }
+
 function ProjectPage({ inbox, onArchive, onBack, onRevoke, onStart, project, rest }) {
+  const [tab, setTab] = useState('overview')
   const [file, setFile] = useState(null)
   const { data, isError } = useQuery({
     queryKey: [...PROJECTS, project.project],
@@ -938,11 +1320,66 @@ function ProjectPage({ inbox, onArchive, onBack, onRevoke, onStart, project, res
   // Right after an update the server part can still be the old one, which sends no grants.
   const grants = data?.grants || []
   const missing = isError ? quiet('Could not load this.') : jsx(Loader, {})
+  const files = data ? `${data.files.length}${data.more ? ' or more' : ''}` : isError ? 'unknown' : '…'
+  const panels = {
+    overview: () =>
+      jsxs(Fragment, {
+        children: [
+          jsx(Section, {
+            title: 'Latest report',
+            children: project.report
+              ? jsxs('p', {
+                  className: 'max-w-3xl whitespace-pre-wrap wrap-anywhere text-sm',
+                  children: [
+                    project.report,
+                    ' ',
+                    jsx('span', {
+                      className: 'text-(--ui-text-tertiary)',
+                      title: exactTime(project.reported_at),
+                      children: `(${formatAgo(project.reported_at, AGO)})`
+                    })
+                  ]
+                })
+              : quiet('No report yet.')
+          }),
+          jsx(Section, {
+            title: 'At a glance',
+            children: jsxs('ul', {
+              className: 'text-sm',
+              children: [jsx('li', { children: `Open requests: ${project.needs_you}` }), jsx('li', { children: `Files: ${files}` })]
+            })
+          }),
+          jsx(Section, {
+            title: 'Access',
+            children: jsxs(Fragment, {
+              children: [
+                quiet(
+                  `${project.project_manager || 'No Project Manager'} works in ${data?.folder || 'the project folder'} and has no shell. ` +
+                    (grants.length ? 'You also opened these folders for it:' : 'It cannot read or write any other folder.')
+                ),
+                grants.length ? jsx(Grants, { grants, onRevoke }) : null
+              ]
+            })
+          })
+        ]
+      }),
+    requests: () => inbox,
+    files: () =>
+      data
+        ? jsx(ProjectFiles, {
+            files: data.files,
+            more: data.more,
+            onOpen: path => attempt(async () => setFile(await read(path))),
+            onSave: path => attempt(async () => saveFile(await read(path)))
+          })
+        : missing,
+    brief: () => (data ? (data.brief ? jsx(Brief, { text: data.brief }) : quiet('The file brief.md is missing.')) : missing)
+  }
 
   return jsxs(Fragment, {
     children: [
       jsxs('div', {
-        className: 'flex flex-wrap items-center gap-3',
+        className: 'flex shrink-0 flex-wrap items-center gap-3',
         children: [
           jsx(Button, { onClick: onBack, size: 'sm', variant: 'secondary', children: 'All projects' }),
           jsx('h1', { className: 'text-lg font-semibold', children: project.name }),
@@ -965,47 +1402,22 @@ function ProjectPage({ inbox, onArchive, onBack, onRevoke, onStart, project, res
           })
         ]
       }),
-      jsx(Section, {
-        title: 'Latest report',
-        children: project.report
-          ? jsx('p', { className: 'text-sm', children: `${project.report} (${formatAgo(project.reported_at, AGO)})` })
-          : quiet('No report yet.')
-      }),
-      jsx(Section, { title: 'Requests', children: inbox }),
-      jsx(Section, {
-        title: 'Brief',
-        children: data
-          ? data.brief
-            ? jsx('div', {
-                className: 'max-h-96 overflow-auto whitespace-pre-wrap text-sm text-(--ui-text-secondary)',
-                children: data.brief
-              })
-            : quiet('The file brief.md is missing.')
-          : missing
-      }),
-      jsx(Section, {
-        title: 'Files',
-        children: data
-          ? jsx(ProjectFiles, {
-              files: data.files,
-              more: data.more,
-              onOpen: path => attempt(async () => setFile(await read(path))),
-              onSave: path => attempt(async () => saveFile(await read(path)))
-            })
-          : missing
-      }),
-      jsx(Section, {
-        title: 'Access',
-        children: jsxs(Fragment, {
-          children: [
-            quiet(
-              `${project.project_manager || 'No Project Manager'} works in ${data?.folder || 'the project folder'} and has no shell. ` +
-                (grants.length ? 'You also opened these folders for it:' : 'It cannot read or write any other folder.')
-            ),
-            grants.length ? jsx(Grants, { grants, onRevoke }) : null
-          ]
+      jsx(Tabs, {
+        className: 'max-w-full shrink-0 overflow-x-auto',
+        onValueChange: setTab,
+        value: tab,
+        children: jsx(TabsList, {
+          className: 'w-fit',
+          children: Object.entries(PROJECT_TABS).map(([id, label]) => jsx(TabsTrigger, { value: id, children: label }, id))
         })
       }),
+      // Only this part scrolls, so the header and the tabs stay.
+      jsx('div', {
+        'aria-label': PROJECT_TABS[tab],
+        className: 'flex min-h-0 flex-1 flex-col gap-5 overflow-auto',
+        role: 'tabpanel',
+        children: panels[tab]()
+      }, tab),
       file
         ? jsx(Dialog, {
             onOpenChange: open => open || setFile(null),
@@ -1059,7 +1471,9 @@ function VaultBar({ onOpen, vault }) {
 function ProjectsPage({ load, refresh, rest }) {
   const [vaultOpen, setVaultOpen] = useState(vaultWindow)
   const [open, setOpen] = useState(null)
-  const [archived, setArchived] = useState('active')
+  // Kept here, so that they are still there after a look at one project.
+  const [filter, setFilter] = useState('all')
+  const view = useState(NO_VIEW)
   const [busy, setBusy] = useState(false)
   const { data, isError } = useQuery({
     queryKey: PROJECTS,
@@ -1102,7 +1516,11 @@ function ProjectsPage({ load, refresh, rest }) {
     const requests = inbox.data?.requests.filter(request => request.project === project.project) || []
 
     body = jsx(ProjectPage, {
-      inbox: requests.length ? jsx(RequestList, { refresh, requests, rest }) : quiet('No requests yet.'),
+      inbox: inbox.data
+        ? jsx(RequestList, { refresh, requests, rest, View: RequestTable })
+        : inbox.isError
+          ? quiet('Could not load this.')
+          : jsx(Loader, {}),
       onArchive: row =>
         attempt(() => post(rest, `/projects/${row.project}/${row.archived_at ? 'reopen' : 'archive'}`)).then(refresh),
       onBack: () => setOpen(null),
@@ -1112,44 +1530,26 @@ function ProjectsPage({ load, refresh, rest }) {
       rest
     })
   } else if (data) {
-    const shown = data.projects.filter(row => Boolean(row.archived_at) === (archived === 'archived'))
-    const hidden = data.projects.some(row => row.archived_at)
-
     body = jsxs(Fragment, {
       children: [
         jsxs('div', {
           className: 'flex flex-wrap items-center gap-3',
           children: [
             jsx('h1', { className: 'text-lg font-semibold', children: 'Company Projects' }),
-            hidden || archived === 'archived'
-              ? jsx(SegmentedControl, {
-                  onChange: setArchived,
-                  options: [
-                    { id: 'active', label: 'Active' },
-                    { id: 'archived', label: 'Archived' }
-                  ],
-                  sizing: 'content',
-                  value: archived
-                })
-              : null,
             jsx('span', { className: 'flex-1' }),
             jsx(CeoBar, { busy, ceo: data.ceo, onCreate: createCeo, onStart: start, setup: data.setup })
           ]
         }),
         data.vault ? jsx(VaultBar, { onOpen: openVault, vault: data.vault }) : null,
-        shown.length
-          ? jsx('ul', {
-              children: shown.map(row => jsx(ProjectLine, { onOpen: setOpen, project: row }, row.project))
-            })
-          : jsx(EmptyState, {
-              title: archived === 'archived' ? 'No archived projects' : 'No projects yet',
-              description:
-                archived === 'archived'
-                  ? undefined
-                  : data.ceo
-                    ? 'Tell the CEO what you want to achieve.'
-                    : 'Create the CEO first. Then tell the CEO what you want to achieve.'
-            })
+        jsx(ProjectList, {
+          filter,
+          hasCeo: Boolean(data.ceo),
+          kept: view,
+          onFilter: setFilter,
+          onOpen: setOpen,
+          projects: data.projects,
+          requests: inbox.data?.requests || []
+        })
       ]
     })
   } else if (isError) {
