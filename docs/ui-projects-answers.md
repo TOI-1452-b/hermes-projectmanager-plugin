@@ -41,7 +41,10 @@ Yes, all of it. Two values are worked out from what is loaded:
 - **Access** with Revoke is on the Overview tab.
 - **Very narrow**: after Updated and Project Manager, Latest report hides too.
 
+## Speed with many projects
+
+`GET /projects` and `GET /roles` took about 5 seconds with 50 projects, because they asked Hermes for the home folder once for each. Now they ask once, and take 0.2 to 0.5 seconds.
+
 ## Limits
 
-- `GET /roles` takes about 5 seconds with 50 agents, because it looks up the Hermes home once for each agent. `GET /projects` had the same fault. It now looks once, which took it from about 5 seconds to 0.3.
 - A project folder shows at most 500 files, as before.
