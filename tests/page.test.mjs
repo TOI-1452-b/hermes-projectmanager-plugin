@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 
+const { version: VERSION } = JSON.parse(await readFile(new URL('../pm-hub/dashboard/manifest.json', import.meta.url), 'utf8'))
 const source = await readFile(new URL('../pm-hub/desktop/plugin.js', import.meta.url), 'utf8')
 
 const sdk = `
@@ -87,7 +88,7 @@ function load({ requests = [], rest, call } = {}) {
   }
   const answer = rest ?? (async (path, options) => (options && called.push([path, options]), data))
   plugin.register({
-    rest: async (path, options) => (path === '/roles' ? { agents: [], ...(await answer(path, options)) } : answer(path, options)),
+    rest: async (path, options) => (path === '/roles' ? { agents: [], plugin: VERSION, ...(await answer(path, options)) } : answer(path, options)),
     onEvent: (type, listener) => (listeners[type] = listener),
     setInterval: () => () => undefined,
     register,
@@ -724,26 +725,47 @@ test('during an update a message names the agent until all are done, and a failu
   assert.deepEqual(saved, ['/agents/pm-b/role', '/agents/pm-c/role'])
 })
 
-test('when the server part is replaced during an update, the agents are updated again with its rules', async () => {
-  // Right after an update of the plugin the old server part answers first, without the limit of turns.
-  let version = 'old'
-  let has = 'none'
-  const rest = async (path, options) => {
-    if (options) has = options.body.version
-    const limits = version === 'new' ? { goal_turns: 100 } : {}
-    return { requests: [], roles, agents: [holder({ agent: 'pm-a', version, up_to_date: has === version, ...limits })] }
-  }
-  const { called } = load({
-    rest,
-    call: (kind, method) => {
-      if (method === 'plugins.manage') version = 'new'
-      return { code: 0, output: '', gateway_reloaded: true }
+test('the page, the server part and the plugin have the same version', async () => {
+  const yaml = await readFile(new URL('../pm-hub/plugin.yaml', import.meta.url), 'utf8')
+  assert.ok(source.includes(`const VERSION = '${VERSION}'`))
+  assert.ok(yaml.split('\n').includes(`version: ${VERSION}`))
+})
+
+for (const [name, first] of [['does not know the agents yet', 'none'], ['calls its old rules current', 'old']]) {
+  test(`an old server part that ${name} is replaced, and the agents get the new rules`, async () => {
+    let version = 'old'
+    const has = { 'pm-a': first, 'pm-b': first }
+    const rest = async (path, options) => {
+      if (options) has[path.split('/')[2]] = options.body.version
+      const limits = version === 'new' ? { goal_turns: 100 } : {}
+      return {
+        requests: [], roles, plugin: version === 'new' ? VERSION : undefined,
+        agents: Object.keys(has).map(agent => holder({ agent, version, up_to_date: has[agent] === version, ...limits }))
+      }
     }
+    const { called } = load({
+      rest,
+      call: (kind, method) => {
+        if (method === 'plugins.manage') version = 'new'
+        return { code: 0, output: '', gateway_reloaded: true }
+      }
+    })
+    await settled()
+    assert.deepEqual(has, { 'pm-a': 'new', 'pm-b': 'new' })
+    assert.equal(called.filter(([, method, params]) => method === 'cli.exec' && params.argv.includes('goals.max_turns')).length, 2)
+    assert.equal(called.filter(([kind, notice]) => kind === 'notify' && notice.kind === 'success').length, 1)
   })
+}
+
+test('a server part that stays old is reported, and the agents are not updated again and again', async () => {
+  const saved = []
+  const rest = async (path, options) =>
+    (options && saved.push(path), { requests: [], roles, plugin: '0.1.0', agents: [holder({ agent: 'pm-a' })] })
+  const { called } = load({ rest, call: () => ({ code: 0, output: '', gateway_reloaded: true }) })
   await settled()
-  assert.equal(has, 'new')
-  assert.ok(called.some(([, method, params]) => method === 'cli.exec' && params.argv.includes('goals.max_turns')))
-  assert.equal(called.filter(([kind, notice]) => kind === 'notify' && notice.kind === 'success').length, 1)
+  assert.deepEqual(saved, ['/agents/pm-a/role'])
+  const last = called.filter(([kind]) => kind === 'notify').at(-1)[1]
+  assert.equal(last.title, 'Pm-ai-hub is not completely updated')
 })
 
 test('an approved access can get a last day, and only that kind of request asks for one', async () => {

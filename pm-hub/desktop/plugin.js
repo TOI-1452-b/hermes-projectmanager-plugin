@@ -1770,12 +1770,18 @@ async function applyRole(rest, agent) {
   await post(rest, `/agents/${agent.agent}/role`, { version: agent.version })
 }
 
+// The version of this page, the same as in plugin.yaml. After an update Hermes can keep running the old server part.
+const VERSION = '0.8.2'
+
 // One slot, so each message about an update replaces the one before.
 const UPDATE_NOTICE = 'pm-hub-update'
 
 async function applyRolesNow(rest, look) {
-  const { agents } = await rest('/roles')
-  const old = agents.filter(agent => !agent.up_to_date)
+  const { agents, plugin } = await rest('/roles')
+  // An old server part calls its old rules current. Loading the code of one agent brings the new server part.
+  const old = agents
+    .filter((agent, index) => !agent.up_to_date || (plugin !== VERSION && index === 0))
+    .map(agent => ({ ...agent, up_to_date: false }))
   const failed = []
 
   for (const [done, agent] of old.entries()) {
@@ -1798,12 +1804,23 @@ async function applyRolesNow(rest, look) {
       message: `${failed.join(' ')} Reload the page to try again.`
     })
   } else if (old.length) {
-    // Right after an update the server part can still be the old one, and loading an agent's code brings the new one.
-    // Then the agents got the old rules a moment ago.
+    // When the server part was replaced on the way, the agents got the old rules a moment ago.
+    const now = await rest('/roles')
     const versions = new Map(agents.map(agent => [agent.agent, agent.version]))
 
-    if ((await rest('/roles')).agents.some(agent => agent.version !== versions.get(agent.agent))) {
+    if (now.agents.some(agent => agent.version !== versions.get(agent.agent))) {
       return applyRolesNow(rest, look)
+    }
+
+    if (now.plugin !== VERSION) {
+      host.notify({
+        id: UPDATE_NOTICE,
+        kind: 'error',
+        title: 'Pm-ai-hub is not completely updated',
+        message: 'This page and the server part have different versions. Reload the page. If this message comes back, restart Hermes.'
+      })
+
+      return
     }
 
     host.notify({

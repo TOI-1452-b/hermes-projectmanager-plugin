@@ -286,7 +286,7 @@ class Backend:
                                "toolsets_off": roles.TOOLSETS_OFF, "goal_turns": role.get("goal_turns"),
                                "version": roles.version(soul),
                                "up_to_date": row["role_version"] == roles.version(soul)})
-            return {"agents": agents, "roles": [
+            return {"plugin": roles.PLUGIN, "agents": agents, "roles": [
                 {"role": key, "name": role["name"], "description": role["description"],
                  "access": roles.access_in_words(role)}
                 for key, role in [*roles.BUILT_IN.items(), *((row["role"], row) for row in custom)]]}
