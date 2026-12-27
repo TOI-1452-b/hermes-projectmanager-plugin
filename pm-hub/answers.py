@@ -55,7 +55,7 @@ def turn_starts(ctx: HookContext, event: TurnInput) -> AddContext | None:
     # Something the owner typed in this chat. Hermes names the client only for a turn that came from an
     # app window, so a scheduled job, another agent or a background result never counts as a reply.
     waiting = [r for r in requests if r["status"] == "needs_you" and r["purpose"] is None]
-    undecided = [r for r in requests if r["status"] == "needs_you" and r["purpose"]]
+    undecided = [r for r in requests if r["status"] == "needs_you" and r["purpose"] not in (None, "paused")]
     if not (waiting or undecided) or ctx.session.turn_client is None or ctx.session.turn_origin is not None:
         return None
     replied = [r for r in waiting if store.answer_request(path, r["id"], "replied", message, delivered=True)]

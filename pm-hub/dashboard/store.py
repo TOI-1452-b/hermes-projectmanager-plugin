@@ -11,10 +11,15 @@ it by path.
 import json
 import re
 import sqlite3
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+
+# When this program started: the gateway, for both halves of the plugin. It is kept outside the module, because
+# switching the plugin off and on loads the module again.
+STARTED = sys.__dict__.setdefault("_pm_hub_started", time.time_ns() // 1_000_000)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pings (
@@ -132,9 +137,29 @@ CREATE TABLE IF NOT EXISTS vault (
     agent TEXT,
     session_id TEXT
 );
+
+-- The work on an approved plan, one row per project, from the first approval on. work.py reads the state from it.
+-- request: the inbox line about the current stop. noticed_at: when a page first saw that a restart cut it off.
+CREATE TABLE IF NOT EXISTS work (
+    project TEXT PRIMARY KEY REFERENCES projects (slug),
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    running INTEGER NOT NULL DEFAULT 0,
+    turns INTEGER NOT NULL DEFAULT 0,
+    last_activity INTEGER NOT NULL,
+    verdict TEXT,
+    reason TEXT,
+    wait_until INTEGER,
+    request INTEGER REFERENCES owner_requests (id),
+    noticed_at INTEGER,
+    recoveries INTEGER NOT NULL DEFAULT 0,
+    restarted_at INTEGER,
+    resumed_at INTEGER
+);
 """
 
-_PURPOSES = "purpose IN ('project', 'plan', 'result', 'role', 'access')"
+_PURPOSES = "purpose IN ('project', 'plan', 'result', 'role', 'access', 'paused')"
 
 # Columns that came after the first version of a table.
 _ADDED = {
@@ -466,6 +491,14 @@ def answer_request(path: Path, request: int, decision: str, reply: str | None = 
     already has an answer, or it is a proposal: a yes to that is recorded by ``finish_setup``."""
     now = _now()
     with _open(path) as connection:
+        if decision == "denied":
+            # The agent did not ask this, so it gets no answer. It just stays paused.
+            row = connection.execute(
+                "UPDATE owner_requests SET status = 'done', decision = 'denied', answered_at = ?, delivered_at = ?,"
+                " closed_at = ? WHERE id = ? AND purpose = 'paused' AND status = 'needs_you' RETURNING *",
+                (now, now, now, request)).fetchone()
+            if row:
+                return dict(row)
         row = connection.execute(
             "UPDATE owner_requests SET status = 'with_pm', decision = ?, reply = ?, answered_at = ?, delivered_at = ?"
             " WHERE id = ? AND status = 'needs_you' AND NOT (purpose IS 'project' AND ? = 'approved')"
@@ -480,7 +513,107 @@ def answer_request(path: Path, request: int, decision: str, reply: str | None = 
                                " changed_at = excluded.changed_at", (now, request))
         if row and decision == "approved" and row["purpose"] == "access":
             connection.execute("UPDATE grants SET granted_at = ?, ends_at = ? WHERE request = ?", (now, ends_at, request))
+        if row and decision == "approved" and row["purpose"] == "plan":
+            connection.execute(
+                "INSERT INTO work (project, agent, session_id, plan, last_activity) VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT (project) DO UPDATE SET agent = excluded.agent, session_id = excluded.session_id,"
+                " plan = excluded.plan", (row["project"], row["agent"], row["session_id"], row["body"], now))
+        if row:
+            # The answer starts the agent again, with all its turns.
+            connection.execute("UPDATE work SET turns = 0, recoveries = 0, verdict = NULL, reason = NULL, request = NULL,"
+                               " noticed_at = NULL, last_activity = ? WHERE agent = ?", (now, row["agent"]))
         return dict(row) if row else None
+
+
+def list_work(path: Path) -> list[dict]:
+    """The work of every project that has an approved plan, with what its state depends on."""
+    with _open(path) as connection:
+        return [dict(row) for row in connection.execute(
+            "SELECT w.*, p.name, p.status, p.archived_at, (SELECT count(*) FROM owner_requests r WHERE r.agent = w.agent"
+            " AND r.status = 'needs_you' AND r.purpose IS NOT 'paused') AS waiting"
+            " FROM work w JOIN projects p ON p.slug = w.project")]
+
+
+def find_work(path: Path, agent: str) -> dict | None:
+    with _open(path) as connection:
+        row = connection.execute("SELECT * FROM work WHERE agent = ?", (agent,)).fetchone()
+        return dict(row) if row else None
+
+
+def ask_to_continue(path: Path, project: str, subject: str, why: str) -> dict | None:
+    """The inbox line about work that stopped, once for each stop. None when there already is one."""
+    with _open(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM work WHERE project = ? AND request IS NULL", (project,)).fetchone()
+        if row is None:
+            return None
+        request = connection.execute(
+            "INSERT INTO owner_requests (agent, session_id, kind, subject, body, role, project, priority, purpose,"
+            " created_at) VALUES (?, ?, 'approval', ?, ?, 'project-manager', ?, 'high', 'paused', ?) RETURNING *",
+            (row["agent"], row["session_id"], subject, why, project, _now())).fetchone()
+        connection.execute("UPDATE work SET request = ? WHERE project = ?", (request["id"], project))
+        return dict(request)
+
+
+def forget_question(path: Path, project: str) -> None:
+    """The owner answered the last line about this stop and may now be asked again."""
+    with _open(path) as connection:
+        connection.execute("UPDATE work SET request = NULL WHERE project = ?", (project,))
+
+
+def notice_restart(path: Path, project: str) -> int:
+    """When a page first saw that a restart cut this work off."""
+    with _open(path) as connection:
+        return connection.execute("UPDATE work SET noticed_at = coalesce(noticed_at, ?) WHERE project = ?"
+                                  " RETURNING noticed_at", (_now(), project)).fetchone()["noticed_at"]
+
+
+def _work_goes_on(connection: sqlite3.Connection, agent: str) -> bool:
+    """The question whether to continue has answered itself. True when a line left the inbox."""
+    now = _now()
+    connection.execute("UPDATE work SET request = NULL, noticed_at = NULL WHERE agent = ?", (agent,))
+    return bool(connection.execute(
+        "UPDATE owner_requests SET status = 'done', decision = 'replied', reply = 'The work went on.', answered_at = ?,"
+        " delivered_at = ?, closed_at = ? WHERE agent = ? AND purpose = 'paused' AND status = 'needs_you'",
+        (now, now, now, agent)).rowcount)
+
+
+def work_turn_starts(path: Path, agent: str, session_id: str, after_restart: bool) -> bool:
+    """``session_id``: Hermes gives a long chat a new one when it compresses it. True when this took a line out of
+    the inbox."""
+    now = _now()
+    with _open(path) as connection:
+        if after_restart:
+            connection.execute("UPDATE work SET restarted_at = ?, resumed_at = ?, recoveries = recoveries + 1"
+                               " WHERE agent = ?", (STARTED, now, agent))
+        connection.execute("UPDATE work SET running = 1, session_id = ?, last_activity = ?, verdict = NULL,"
+                           " reason = NULL, wait_until = NULL WHERE agent = ?", (session_id, now, agent))
+        return _work_goes_on(connection, agent)
+
+
+def work_turn_ends(path: Path, agent: str, session_id: str, completed: bool, verdict: str | None) -> None:
+    with _open(path) as connection:
+        connection.execute("UPDATE work SET running = 0, session_id = ?, last_activity = ?, verdict = ?, turns = turns + ?,"
+                           " recoveries = CASE WHEN ? THEN 0 ELSE recoveries END WHERE agent = ?",
+                           (session_id, _now(), verdict, completed, completed, agent))
+
+
+def judge_work(path: Path, agent: str, verdict: str, reason: str, seconds: int) -> bool:
+    """Save what Hermes' judge said after the last turn. False when the next turn already runs."""
+    now = _now()
+    with _open(path) as connection:
+        return bool(connection.execute(
+            "UPDATE work SET verdict = ?, reason = ?, wait_until = ? WHERE agent = ? AND NOT running",
+            (verdict, reason, now + seconds * 1000, agent)).rowcount)
+
+
+def touch_work(path: Path, agent: str) -> bool:
+    """The agent did something. Not counted while a restart is unrepaired: another chat of the agent would hide it.
+    True when this took a line out of the inbox."""
+    with _open(path) as connection:
+        row = connection.execute("UPDATE work SET last_activity = ? WHERE agent = ? AND last_activity >= ? RETURNING *",
+                                 (_now(), agent, STARTED)).fetchone()
+        return bool(row and row["running"] and row["request"]) and _work_goes_on(connection, agent)
 
 
 def list_grants(path: Path, agent: str) -> list[dict]:
@@ -566,6 +699,7 @@ _APPROVED = {
     "role": "The role is saved and shows in the Role Hub. Do not propose it again. Tell the owner in one sentence.",
     "access": "The folder is open to you now, with everything in it. Use its full path. The owner can end this at any "
               "time. Continue your work.",
+    "paused": "",
 }
 _TRY_AGAIN = {
     None: "do not do it, and do not look for a way around it. If it is still needed, send a new request with "
@@ -583,6 +717,10 @@ _TRY_AGAIN = {
 
 def answer_message(row: dict) -> str:
     """The answer from the inbox, as the message the agent gets in its session."""
+    if row["purpose"] == "paused":
+        return (f"Pm-ai-hub: your work had stopped, and the owner wants you to continue it (#{row['id']}). See what is "
+                "already done in your project folder, then go on with the approved plan. If you need a decision or an "
+                "answer from the owner, ask with ask_owner. When everything is done, call submit_result.")
     # The agent wrote the subject. Hermes opens a file behind an "@file:" in a message, and a wide @ is only text.
     subject = row["subject"].replace("@", "\uff20")
     about = f'Answer from the owner to your request #{row["id"]} "{subject}": '
@@ -590,6 +728,10 @@ def answer_message(row: dict) -> str:
         return f"{about}APPROVED. {_APPROVED[row['purpose']]}"
     comment = f"\n\nThe owner's comment: {row['reply']}" if row["reply"] else ""
     return f"{about}DENIED. This is final for this request: {_TRY_AGAIN[row['purpose']]}{comment}"
+
+
+RESTART_MESSAGE = ("Pm-ai-hub: Hermes was restarted while you worked. See what is already done in your project folder, "
+                   "then go on with the approved plan. Do not repeat finished steps.")
 
 
 def answer_submission(row: dict) -> str:

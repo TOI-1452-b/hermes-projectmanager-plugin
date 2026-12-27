@@ -24,6 +24,9 @@ store = _load("store")
 projects = _load("projects")
 roles = _load("roles")
 vault = _load("vault")
+work = _load("work")
+
+_LIMITS = roles.BUILT_IN[roles.PROJECT_MANAGER]
 
 # An answer waits while the agent is still busy, and gets lost if the page closes before sending it.
 # After this long the page offers to send it again. A second copy never runs twice.
@@ -77,14 +80,28 @@ def _first_message(home: Path, agent: dict, project: dict | None = None) -> dict
     return {**about, "agent": agent["agent"], "submission_id": f"pm-hub-start-{agent['agent']}"}
 
 
-def _for_page(row: dict) -> dict:
+def _goal(row: dict, job: dict | None) -> str | None:
+    """What the page tells Hermes' goal command before it sends this answer. Every answer starts the work again."""
+    if job is None or job["session_id"] != row["session_id"]:
+        return None
+    if job["status"] == "finished":
+        return "clear"
+    # Without an approved plan there is nothing to work on until a new one is approved.
+    return None if row["purpose"] == "plan" and row["decision"] == "denied" else work.goal(job["name"], job["plan"])
+
+
+def _for_page(row: dict, jobs: list[dict] = ()) -> dict:
     """The row, with the message the page still has to send into the agent's session."""
     if row["status"] != "with_pm" or row["delivered_at"] is not None:
         return row
+    job = next((job for job in jobs if job["agent"] == row["agent"]), None)
     return {**row, "delivery": {
         "message": store.answer_message(row),
         "submission_id": store.answer_submission(row),
         "late": time.time() * 1000 - row["answered_at"] > _LATE_MS,
+        "goal": _goal(row, job),
+        # A turn that hangs has to end before the work can go on.
+        "interrupt": bool(job and job["running"] and row["purpose"] == "paused"),
     }}
 
 
@@ -127,14 +144,40 @@ class Backend:
             if row is None:
                 raise HTTPException(409, refusal)
             announce("requests.changed")
-            return {"request": _for_page(row)}
+            return {"request": _for_page(row, store.list_work(database()))}
+
+        def look_at_work(path: Path) -> tuple[dict, list[dict]]:
+            """The state of each project's work, and the work a page has to start again after a restart. Work that
+            stopped gets its line in the inbox here."""
+            now, states, restarts = time.time_ns() // 1_000_000, {}, []
+            for job in store.list_work(path):
+                found = work.state(job, _LIMITS, store.STARTED, now)
+                states[job["project"]] = {
+                    **{key: found[key] for key in ("state", "why")}, "turns": job["turns"],
+                    "goal_turns": _LIMITS["goal_turns"], "last_activity": job["last_activity"],
+                    "restarted_at": job["restarted_at"], "resumed_at": job["resumed_at"]}
+                if found["state"] not in ("paused", "stalled") or job["archived_at"] is not None:
+                    continue
+                if found["restart"]:
+                    if now - store.STARTED > work.RESTART_MS:
+                        restarts.append({
+                            "agent": job["agent"], "session_id": job["session_id"], "message": store.RESTART_MESSAGE,
+                            "submission_id": f"pm-hub-restart-{job['project']}-{store.STARTED}"})
+                    if now - store.notice_restart(path, job["project"]) < work.GRACE_MS:
+                        continue
+                if job["request"] is None:
+                    store.ask_to_continue(path, job["project"], f"PM {found['state']}, continue?", found["why"])
+            return states, restarts
 
         @router.get("/requests")
         def requests() -> dict:
             path = database()
+            _, restarts = look_at_work(path)
+            jobs = store.list_work(path)
             setups = {row["request"]: setup_state(row) for row in store.list_setups(path)}
-            return {"requests": [{**_for_page(row), "setup": setups.get(row["id"])} for row in store.list_requests(path)],
-                    "projects": store.list_projects(path)}
+            return {"requests": [{**_for_page(row, jobs), "setup": setups.get(row["id"])}
+                                 for row in store.list_requests(path)],
+                    "projects": store.list_projects(path), "restarts": restarts}
 
         @router.post("/requests/{request}/answer")
         def answer(request: int, body: Answer) -> dict:
@@ -154,13 +197,14 @@ class Backend:
             # Asking Hermes for the home takes about 0.1 seconds, so not once per project.
             path, root = database(), home()
             agents = {row["agent"]: row for row in store.list_agents(path)}
+            states, _ = look_at_work(path)
             ceo = next((row for row in agents.values() if row["role"] == "ceo"), None)
             setup = next((row for row in store.list_setups(path) if row["request"] is None), None)
             return {
                 "vault": store.vault(path),
                 "ceo": ceo and {**ceo, "start": _first_message(root, ceo)},
                 "setup": setup and setup_state(setup),
-                "projects": [{**row, "start": row["project_manager"] and
+                "projects": [{**row, "work": states.get(row["project"]), "start": row["project_manager"] and
                               _first_message(root, agents[row["project_manager"]], row)}
                              for row in store.list_projects(path)],
             }
@@ -182,12 +226,30 @@ class Backend:
             except OSError as error:
                 raise HTTPException(404, "There is no such file in this project.") from error
 
+        @router.post("/projects/{slug}/continue")
+        def continue_work(slug: str) -> dict:
+            """The owner continues stopped work from the project page, also after saying no in the inbox."""
+            path, found = database(), find_project(slug)
+            job = next((row for row in store.list_work(path) if row["project"] == slug), None)
+            if job is None or found["archived_at"] is not None or work.state(
+                    job, _LIMITS, store.STARTED, time.time_ns() // 1_000_000)["state"] not in ("paused", "stalled"):
+                raise HTTPException(409, "This work is not paused.")
+            line = next((row for row in store.open_requests(path, job["agent"])
+                         if row["purpose"] == "paused" and row["status"] == "needs_you"), None)
+            if line is None:
+                store.forget_question(path, slug)
+                line = store.ask_to_continue(path, slug, "PM paused, continue?", "You continued it from the project page.")
+            return changed(line and store.answer_request(path, line["id"], "approved"), "This work is not paused.")
+
         @router.post("/projects/{slug}/{change}")
         def archive(slug: str, change: Literal["archive", "reopen"]) -> dict:
             find_project(slug)
             store.archive_project(database(), slug, change == "archive")
             announce("projects.changed")
-            return {"ok": True}
+            job = next((row for row in store.list_work(database()) if row["project"] == slug), None)
+            # Without this Hermes would go on working for an archived project.
+            return {"pause": job and change == "archive" and job["status"] == "working" and {
+                "agent": job["agent"], "session_id": job["session_id"], "goal": "pause"} or None}
 
         @router.post("/grants/{request}/revoke")
         def revoke(request: int) -> dict:
@@ -221,7 +283,8 @@ class Backend:
                 folder = projects.folder(root, row["project"]) if row["project"] else roles.company(root)
                 soul = roles.text(row["role"], role, folder, names.get(row["project"], ""))
                 agents.append({"agent": row["agent"], "role": role["name"], "soul": soul, "folder": str(folder),
-                               "toolsets_off": roles.TOOLSETS_OFF, "version": roles.version(soul),
+                               "toolsets_off": roles.TOOLSETS_OFF, "goal_turns": role.get("goal_turns"),
+                               "version": roles.version(soul),
                                "up_to_date": row["role_version"] == roles.version(soul)})
             return {"agents": agents, "roles": [
                 {"role": key, "name": role["name"], "description": role["description"],
@@ -279,6 +342,7 @@ class Backend:
             announce("requests.changed")
             return {"id": setup["id"], "agent": agent, "title": title, "soul": soul,
                     "description": description, "toolsets_off": roles.TOOLSETS_OFF,
+                    "goal_turns": _LIMITS["goal_turns"] if slug else None,
                     "folder": str(projects.folder(home(), slug) if slug else roles.company(home()))}
 
         @router.post("/setups/{setup}/files")

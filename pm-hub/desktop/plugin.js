@@ -169,14 +169,92 @@ const projectKey = request => (request.project ? `project:${request.project}` : 
 const projectName = request => (request.project ? request.project_name || request.project : 'Company')
 const waiting = requests => requests.filter(request => request.status === 'needs_you').length
 
-/** Send the owner's answer into the session the request came from, open or not. */
-function deliver({ agent, delivery, session_id }) {
+const GOAL_TRIES = 10
+const GOAL_WAIT_MS = 500
+const pause = ms => new Promise(done => setTimeout(done, ms))
+
+// How every message begins that this page sends to a Project Manager.
+const OURS = /^(Pm-ai-hub: |Answer from the owner to your request #)/
+
+/** Load a chat. A turn that a crash of Hermes cut off holds up every later message until somebody discards it.
+ *  Hermes keeps it because it does not know what the turn had already done, and never runs it again. The messages
+ *  sent here tell the agent to look first, so discarding is safe. Without `all` only our own turns are discarded. */
+async function openWork(chat, all) {
+  const opened = await host.request('session.resume', { ...chat, omit_messages: true })
+  const lost = (opened?.pending || []).filter(turn => turn.status === 'unknown' && (all || OURS.test(turn.text)))
+
+  for (const { admission_id, execution_generation } of lost) {
+    await host.request('prompt.resolve_unknown', { ...chat, admission_id, execution_generation })
+  }
+}
+
+/** Run Hermes' goal command in a chat. It needs the chat to be loaded, which sending a message does by itself. */
+async function setGoal({ agent, goal, session_id }) {
+  const chat = { session_id, profile: agent }
+
+  await openWork(chat, true)
+
+  return host.request('command.dispatch', { ...chat, name: 'goal', arg: goal })
+}
+
+/** Send the owner's answer into the session the request came from, open or not. For a Project Manager with an
+ *  approved plan the plan becomes the goal first, so that Hermes keeps the agent working. */
+async function deliver({ agent, delivery, session_id }) {
+  const chat = { session_id, profile: agent }
+
+  if (delivery.goal) {
+    try {
+      if (delivery.interrupt) {
+        await openWork(chat, true)
+        await host.request('session.interrupt', chat)
+      }
+
+      // Hermes takes no new goal while a turn runs. Then the old goal still counts, except after an interrupt.
+      for (let tries = delivery.interrupt ? GOAL_TRIES : 1; tries > 0; tries--) {
+        const done = await setGoal({ agent, goal: delivery.goal, session_id })
+
+        if (done?.type === 'send' || tries === 1) {
+          break
+        }
+
+        await pause(GOAL_WAIT_MS)
+      }
+    } catch {
+      // The answer matters more. Without the goal the work stops after one turn, and the inbox says so.
+    }
+  }
+
   return host.request('prompt.submit', {
-    session_id,
-    profile: agent,
+    ...chat,
     text: delivery.message,
     submission_id: delivery.submission_id
   })
+}
+
+// Restarts this page has already taken care of. Two open windows do no harm: Hermes runs the same id only once.
+const recovered = new Set()
+
+/** Start the work again that a restart of Hermes cut off. */
+async function recover({ agent, message, session_id, submission_id }) {
+  if (recovered.has(submission_id)) {
+    return
+  }
+
+  recovered.add(submission_id)
+
+  try {
+    const chat = { session_id, profile: agent }
+
+    await openWork(chat, false)
+    const { control } = await host.request('session.control.read', chat)
+
+    // The owner can have paused or cleared the goal in the chat. Then it stays so, and the inbox asks.
+    if (control?.goal?.status === 'active') {
+      await host.request('prompt.submit', { ...chat, text: message, submission_id })
+    }
+  } catch {
+    recovered.delete(submission_id) // The next poll tries again.
+  }
 }
 
 const openChat = request => host.openSession(request.session_id, { profile: request.agent })
@@ -235,14 +313,20 @@ function RequestActions({ onAsk, onSendAgain, request }) {
   }
 
   if (request.status === 'needs_you' && request.kind === 'approval') {
+    const words = wordsFor(request)
+
     return jsxs(Fragment, {
       children: [
-        jsx(Button, { onClick: () => onAsk({ request, decision: 'approved' }), size: 'xs', children: 'Approve' }),
+        jsx(Button, {
+          onClick: () => onAsk({ request, decision: 'approved' }),
+          size: 'xs',
+          children: words.approved.label
+        }),
         jsx(Button, {
           onClick: () => onAsk({ request, decision: 'denied' }),
           size: 'xs',
           variant: 'secondary',
-          children: 'Deny'
+          children: words.denied.label
         })
       ]
     })
@@ -339,6 +423,11 @@ const CONFIRM = {
   approved: { label: 'Approve', title: 'Approve this request?' },
   denied: { label: 'Deny', title: 'Deny this request?' }
 }
+const CONFIRM_PAUSED = {
+  approved: { label: 'Continue', title: 'Let the Project Manager continue?' },
+  denied: { label: 'Not now', title: 'Leave the work paused?' }
+}
+const wordsFor = request => (request.purpose === 'paused' ? CONFIRM_PAUSED : CONFIRM)
 
 function RequestLines({ requests, ...actions }) {
   return jsx('ul', { children: requests.map(request => jsx(RequestLine, { ...actions, request }, request.id)) })
@@ -415,7 +504,10 @@ function RequestList({ refresh, requests, rest, View = RequestLines }) {
 
       const saved = await post(rest, `/requests/${request.id}/answer`, body)
 
-      await send(saved.request)
+      // Work that stays paused has nothing to send.
+      if (saved.request.delivery) {
+        await send(saved.request)
+      }
     } finally {
       await refresh()
     }
@@ -432,7 +524,7 @@ function RequestList({ refresh, requests, rest, View = RequestLines }) {
       }),
       asked
         ? jsx(ConfirmDialog, {
-            confirmLabel: CONFIRM[asked.decision].label,
+            confirmLabel: wordsFor(asked.request)[asked.decision].label,
             // A long path must wrap: the owner has to see all of it.
             description: jsx('span', { className: 'wrap-anywhere', children: asked.request.subject }),
             destructive: asked.decision === 'denied',
@@ -443,14 +535,14 @@ function RequestList({ refresh, requests, rest, View = RequestLines }) {
               void attempt(() => decide(asked))
             },
             open: true,
-            title: CONFIRM[asked.decision].title,
+            title: wordsFor(asked.request)[asked.decision].title,
             children: jsxs(Fragment, {
               children: [
                 jsx('p', {
                   className: 'max-h-64 overflow-auto whitespace-pre-wrap wrap-anywhere text-sm text-(--ui-text-secondary)',
                   children: asked.request.body
                 }),
-                asked.decision === 'denied'
+                asked.decision === 'denied' && asked.request.purpose !== 'paused'
                   ? jsx(Textarea, {
                       'aria-label': 'Comment for the agent',
                       onChange: event => setComment(event.target.value),
@@ -564,10 +656,15 @@ async function configure(agent, ...args) {
   return output
 }
 
-/** Switch off what the role may not use, on every channel, and let the agent work in its own folder. */
-async function limit({ agent, folder, toolsets_off: off }) {
+/** Switch off what the role may not use, on every channel, and let the agent work in its own folder. A role that
+ *  works on a goal also says after how many turns it stops and asks. */
+async function limit({ agent, folder, goal_turns: turns, toolsets_off: off }) {
   await configure(agent, 'set', 'agent.disabled_toolsets', JSON.stringify(off))
   await configure(agent, 'set', 'terminal.cwd', folder)
+
+  if (turns) {
+    await configure(agent, 'set', 'goals.max_turns', String(turns))
+  }
 }
 
 // --- the vault --------------------------------------------------------------------------------------
@@ -979,8 +1076,24 @@ const exactTime = time => fmtDateTime.format(new Date(time))
 
 // --- Company Projects ------------------------------------------------------------------------------
 
-const PROJECT_STATUS = { planning: 'Planning', working: 'Working', finished: 'Finished' }
-const PROJECT_BADGE = { planning: 'muted', working: 'default', finished: 'outline' }
+const PROJECT_STATUS = {
+  planning: 'Planning',
+  working: 'Working',
+  waiting: 'Waiting for you',
+  paused: 'Paused',
+  stalled: 'Stalled',
+  finished: 'Done'
+}
+const PROJECT_BADGE = {
+  planning: 'muted',
+  working: 'default',
+  waiting: 'warn',
+  paused: 'warn',
+  stalled: 'destructive',
+  finished: 'outline'
+}
+// A project whose plan was approved before version 0.8 has no notes about its work, and shows its status.
+const stateOf = project => (project.status === 'working' && project.work?.state) || project.status
 
 const openAgentChat = agent => host.openSession(agent.chat_session, { profile: agent.agent })
 const managerOf = project => ({ agent: project.project_manager, chat_session: project.chat_session })
@@ -1048,11 +1161,11 @@ const PROJECT_FILTER = {
   all: { label: 'All', none: 'No projects yet', has: row => !row.archived_at },
   working: { label: 'Working', none: 'No project is being worked on', has: row => !row.archived_at && row.status !== 'finished' },
   waiting: { label: 'Waiting for you', none: 'Nothing is waiting for you', has: row => !row.archived_at && row.needs_you > 0 },
-  finished: { label: 'Finished', none: 'No finished projects', has: row => !row.archived_at && row.status === 'finished' },
+  finished: { label: 'Done', none: 'No finished projects', has: row => !row.archived_at && row.status === 'finished' },
   archived: { label: 'Archived', none: 'No archived projects', has: row => Boolean(row.archived_at) }
 }
 
-const statusOf = project => (project.archived_at ? 'Archived' : PROJECT_STATUS[project.status])
+const statusOf = project => (project.archived_at ? 'Archived' : PROJECT_STATUS[stateOf(project)])
 
 const PROJECT_COLUMNS = [
   { id: 'name', label: 'Project', opens: true, cell: row => row.name, title: row => row.name, sort: row => row.name },
@@ -1095,8 +1208,8 @@ const PROJECT_COLUMNS = [
   {
     id: 'status',
     label: 'Status',
-    width: '6rem',
-    cell: row => jsx(Badge, { variant: row.archived_at ? 'muted' : PROJECT_BADGE[row.status], children: statusOf(row) }),
+    width: '8rem',
+    cell: row => jsx(Badge, { variant: row.archived_at ? 'muted' : PROJECT_BADGE[stateOf(row)], children: statusOf(row) }),
     sort: statusOf
   }
 ]
@@ -1308,7 +1421,27 @@ function Grants({ grants, onRevoke }) {
 
 const PROJECT_TABS = { overview: 'Overview', requests: 'Requests', files: 'Files', brief: 'Brief' }
 
-function ProjectPage({ inbox, onArchive, onBack, onRevoke, onStart, project, rest }) {
+/** How the work on the approved plan stands, and the button that continues it. */
+function Work({ onContinue, project }) {
+  const { goal_turns: most, last_activity: last, restarted_at: restarted, resumed_at: resumed, state, turns, why } = project.work
+  const lines = [
+    why,
+    `Last activity: ${formatAgo(last, AGO)}. Turns since your last answer: ${turns} of ${most}.`,
+    restarted ? `Hermes was restarted at ${exactTime(restarted)}. The work went on at ${exactTime(resumed)}.` : ''
+  ].filter(Boolean)
+
+  return jsxs('div', {
+    className: 'flex flex-col items-start gap-2 text-sm',
+    children: [
+      ...lines.map(line => jsx('p', { className: 'max-w-3xl wrap-anywhere', children: line }, line)),
+      ['paused', 'stalled'].includes(state) && !project.archived_at
+        ? jsx(Button, { onClick: () => onContinue(project), size: 'sm', children: 'Continue the work' })
+        : null
+    ]
+  })
+}
+
+function ProjectPage({ inbox, onArchive, onBack, onContinue, onRevoke, onStart, project, rest }) {
   const [tab, setTab] = useState('overview')
   const [file, setFile] = useState(null)
   const { data, isError } = useQuery({
@@ -1325,6 +1458,9 @@ function ProjectPage({ inbox, onArchive, onBack, onRevoke, onStart, project, res
     overview: () =>
       jsxs(Fragment, {
         children: [
+          project.work && project.status === 'working'
+            ? jsx(Section, { title: `Work: ${PROJECT_STATUS[stateOf(project)]}`, children: jsx(Work, { onContinue, project }) })
+            : null,
           jsx(Section, {
             title: 'Latest report',
             children: project.report
@@ -1383,7 +1519,7 @@ function ProjectPage({ inbox, onArchive, onBack, onRevoke, onStart, project, res
         children: [
           jsx(Button, { onClick: onBack, size: 'sm', variant: 'secondary', children: 'All projects' }),
           jsx('h1', { className: 'text-lg font-semibold', children: project.name }),
-          jsx(Badge, { variant: PROJECT_BADGE[project.status], children: PROJECT_STATUS[project.status] }),
+          jsx(Badge, { variant: PROJECT_BADGE[stateOf(project)], children: PROJECT_STATUS[stateOf(project)] }),
           project.archived_at ? jsx(Badge, { variant: 'muted', children: 'Archived' }) : null,
           jsx('span', { className: 'flex-1' }),
           project.project_manager
@@ -1522,7 +1658,15 @@ function ProjectsPage({ load, refresh, rest }) {
           ? quiet('Could not load this.')
           : jsx(Loader, {}),
       onArchive: row =>
-        attempt(() => post(rest, `/projects/${row.project}/${row.archived_at ? 'reopen' : 'archive'}`)).then(refresh),
+        attempt(async () => {
+          const { pause: work } = await post(rest, `/projects/${row.project}/${row.archived_at ? 'reopen' : 'archive'}`)
+
+          if (work) {
+            await setGoal(work)
+          }
+        }).then(refresh),
+      onContinue: row =>
+        attempt(async () => deliver((await post(rest, `/projects/${row.project}/continue`)).request)).then(refresh),
       onBack: () => setOpen(null),
       onRevoke: grant => attempt(() => post(rest, `/grants/${grant.request}/revoke`)).then(refresh),
       onStart: start,
@@ -1766,6 +1910,9 @@ export default {
       if (mine === latest) {
         showCount(waiting(data.requests))
       }
+
+      // Right after an update the server part can still be the old one, which sends none.
+      data.restarts?.forEach(work => void recover(work))
 
       return data
     }

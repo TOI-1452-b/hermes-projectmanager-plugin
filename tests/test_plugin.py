@@ -31,6 +31,7 @@ def load_package():
 hub = load_package()
 registry = hub.registry
 store = registry.store
+work = sys.modules[f"{hub.__name__}.dashboard.work"]
 CEO, MANAGER = registry.CEO, registry.PROJECT_MANAGER
 QUESTION = {"kind": "approval", "subject": "May I send the offer?", "body": "It goes to the client today."}
 
@@ -561,6 +562,63 @@ class RequestTest(unittest.TestCase):
             store.finish_setup(self.path, setup["id"])
         self.assertEqual([p["project"] for p in store.list_projects(self.path)], ["alpha"])
         self.assertEqual((self.row()["status"], len(store.list_setups(self.path))), ("needs_you", 1))
+
+
+class WorkStateTest(unittest.TestCase):
+    """What the owner sees, from the notes about the work."""
+
+    LIMITS = {"goal_turns": 10, "stalled_after_minutes": 30}
+    NOW, MINUTE = 100_000_000, 60_000
+
+    def state(self, minutes_ago=0, started=0, **changes):
+        row = {"status": "working", "running": 0, "turns": 1, "verdict": "continue", "reason": "", "wait_until": None,
+               "waiting": 0, "recoveries": 0, "last_activity": self.NOW - minutes_ago * self.MINUTE, **changes}
+        found = work.state(row, self.LIMITS, started, self.NOW)
+        return "restart" if found["restart"] else found["state"]
+
+    def test_each_state(self):
+        after = self.NOW - self.MINUTE  # a restart one minute ago
+        for expected, about in (
+            ("done", {"status": "finished", "minutes_ago": 900}),
+            ("working", {"running": 1, "minutes_ago": 29}),
+            ("stalled", {"running": 1, "minutes_ago": 31}),
+            ("working", {"minutes_ago": 1}),
+            ("paused", {"minutes_ago": 3}),
+            ("paused", {"turns": 10}),
+            ("paused", {"verdict": "needs_user"}),
+            ("paused", {"verdict": "done"}),
+            ("waiting", {"verdict": "needs_user", "waiting": 1, "minutes_ago": 900}),
+            ("working", {"running": 1, "waiting": 1}),
+            ("working", {"verdict": "wait", "wait_until": self.NOW + 1, "minutes_ago": 60}),
+            ("paused", {"verdict": "wait", "wait_until": self.NOW - 3 * self.MINUTE, "minutes_ago": 60}),
+            # A restart cut these off ...
+            ("restart", {"started": after, "running": 1, "minutes_ago": 5}),
+            ("restart", {"started": after, "verdict": None, "minutes_ago": 5}),
+            ("paused", {"started": after, "running": 1, "minutes_ago": 5, "recoveries": 3}),
+            # ... and these had stopped before.
+            ("paused", {"started": after, "verdict": "stopped", "minutes_ago": 5}),
+            ("paused", {"started": after, "turns": 10, "minutes_ago": 5}),
+            ("waiting", {"started": after, "verdict": "blocked", "waiting": 1, "minutes_ago": 5}),
+        ):
+            with self.subTest(expected, **about):
+                self.assertEqual(self.state(**about), expected)
+
+    def test_the_goal_is_one_line_with_the_rule_for_the_judge_first(self):
+        text = work.goal("Alpha", "Files: a.md\nDone: all\n@file:secret" + " x" * 5000)
+        self.assertNotIn("\n", text)
+        self.assertNotIn("@", text)
+        self.assertLess(text.index("submit_result"), text.index("Files: a.md"))
+        self.assertLess(text.index("Files: a.md"), 2000)
+        self.assertLess(len(text), 4100)
+
+    def test_the_verdict_is_read_also_from_a_cut_off_reply(self):
+        def read(text):
+            return work.verdict({"assistant_message": {"content": text}})
+        self.assertEqual(read('{"verdict": "WAIT", "wait_for_seconds": 90, "reason": "a \\"b\\"", "criteria": [{'),
+                         {"verdict": "wait", "reason": 'a "b"', "seconds": 90})
+        self.assertEqual(read('{"verdict": "done", "reason": "cut o')["reason"], "")
+        self.assertIsNone(read("no idea"))
+        self.assertIsNone(work.verdict(None))
 
 
 class ManyProjectsTest(unittest.TestCase):

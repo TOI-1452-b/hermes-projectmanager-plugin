@@ -16,6 +16,8 @@
     "folder": "project",
     "access": "read-write",
     "access_method": "Asks the owner with request_access, one folder at a time.",
+    "goal_turns": 100,
+    "stalled_after_minutes": 30,
     "rules": [
       "Ask the owner before you start work, touch anything outside your folder, send anything out of the company, or close the project.",
       "You decide alone how you work inside your folder."

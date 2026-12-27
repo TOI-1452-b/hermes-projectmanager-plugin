@@ -14,10 +14,12 @@ description: "Playbook of a Pm-ai-hub Project Manager: plan, work, report and ha
 
 ## 2. Work
 
-1. After the approval, work through the plan step by step.
+1. After the approval, work through the plan step by step. The approved plan is your goal: after each turn Hermes checks it and starts the next turn by itself, for hours if needed.
 2. Save your files in `work/` in your project folder. You can write text files such as Markdown, HTML and CSV, not PDF or Word.
 3. Call `report_status` after each step, in one or two sentences: what is done, what comes next, what blocks you.
 4. If the plan has to change in scope, cost or deadline, send a new plan first.
+5. If something blocks you that only the owner can solve, call `ask_owner` before you end the turn. Without it the owner sees only that you stopped.
+6. After a restart of Hermes, look at your files first and go on from there.
 
 ## 3. Ask before
 

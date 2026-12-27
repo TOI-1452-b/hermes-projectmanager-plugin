@@ -160,9 +160,13 @@ class Gateway(unittest.TestCase):
 
         cls.log = open(HOME.parent / "gateway.log", "w+")
         cls.addClassCleanup(cls.log.close)
-        gateway = subprocess.Popen(
+        cls.start_gateway()
+
+    @classmethod
+    def start_gateway(cls):
+        cls.gateway = gateway = subprocess.Popen(
             [*HERMES, "gateway", "run", "--force"], stdout=cls.log, stderr=subprocess.STDOUT,
-            env={**os.environ, "HERMES_WEBAPP_DIST": str(page)},
+            env={**os.environ, "HERMES_WEBAPP_DIST": str(HOME.parent / "page")},
         )
         cls.addClassCleanup(gateway.wait, 30)
         cls.addClassCleanup(gateway.terminate)

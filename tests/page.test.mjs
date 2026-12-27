@@ -400,8 +400,8 @@ test('with 50 projects the search narrows the rows and the filter shows its coun
   const filter = () => all(draw(), node => node.type === 'SegmentedControl')[0].props
   assert.equal(rowsOf(draw()).length, 45)
   assert.deepEqual(filter().options.map(option => option.label),
-    ['All (45)', 'Working (41)', 'Waiting for you (3)', 'Finished (4)', 'Archived (5)'])
-  for (const [text, found] of [['project 44', 1], ['PM-4', 9], ['step 12', 1], ['finished', 4], ['planning', 1], ['nothing', 0], ['', 45]]) {
+    ['All (45)', 'Working (41)', 'Waiting for you (3)', 'Done (4)', 'Archived (5)'])
+  for (const [text, found] of [['project 44', 1], ['PM-4', 9], ['step 12', 1], ['done', 4], ['planning', 1], ['nothing', 0], ['', 45]]) {
     search(draw(), text)
     assert.equal(rowsOf(draw()).length, found, text)
   }
@@ -769,6 +769,95 @@ test('the project page lists the open folders, and Revoke closes one', async () 
   button(page, 'Revoke')[1].props.onClick()
   await settled()
   assert.deepEqual(saved, ['/grants/8/revoke'])
+})
+
+const chat = { session_id: 's1', profile: 'agent-a' }
+const withGoal = changes =>
+  row(1, { delivery: { message: 'Go', submission_id: 'id-1', goal: 'The plan', interrupt: false }, ...changes })
+
+test('an approved plan becomes the goal before the answer is sent, and the answer goes out even without it', async () => {
+  for (const fails of [false, true]) {
+    const saved = withGoal()
+    const { called, inbox } = load({
+      requests: [row(1, { purpose: 'plan' })],
+      rest: async path => (path === '/requests/1/answer' ? { request: saved } : { requests: [row(1, { purpose: 'plan' })], projects: [] }),
+      call: (name, method) => {
+        if (fails && method === 'command.dispatch') throw new Error('no')
+        return { type: 'send' }
+      }
+    })
+    button(inbox(), 'Approve')[0].props.onClick()
+    all(inbox(), node => node.type === 'ConfirmDialog')[0].props.onConfirm()
+    await settled()
+    assert.deepEqual(called.filter(([name]) => name === 'request').map(([, method, params]) => [method, params]), [
+      ['session.resume', { ...chat, omit_messages: true }],
+      ['command.dispatch', { ...chat, name: 'goal', arg: 'The plan' }],
+      ['prompt.submit', { ...chat, text: 'Go', submission_id: 'id-1' }]
+    ])
+  }
+})
+
+test('paused work offers Continue and Not now, and Not now sends the agent nothing', async () => {
+  const line = row(1, { purpose: 'paused', subject: 'PM paused, continue?' })
+  const { called, inbox } = load({
+    requests: [line],
+    rest: async path => (path === '/requests/1/answer' ? { request: { ...line, status: 'done' } } : { requests: [line], projects: [] })
+  })
+  assert.equal(button(inbox(), 'Continue').length, 1)
+  button(inbox(), 'Not now')[0].props.onClick()
+  const dialog = all(inbox(), node => node.type === 'ConfirmDialog')[0]
+  assert.equal(all(dialog, node => node.type === 'Textarea').length, 0)
+  dialog.props.onConfirm()
+  await settled()
+  assert.deepEqual(called, [])
+})
+
+test('work that a restart cut off is started again once, but not a goal the owner paused', async () => {
+  for (const status of ['active', 'paused']) {
+    const restarts = [{ agent: 'agent-a', session_id: 's1', message: 'Go on', submission_id: `restart-${status}` }]
+    const { called, listeners } = load({
+      rest: async () => ({ requests: [], projects: [], restarts }),
+      call: (name, method) =>
+        method === 'session.control.read'
+          ? { control: { goal: { status } } }
+          : {
+              pending: [
+                { admission_id: 'ours', execution_generation: 3, status: 'unknown', text: 'Pm-ai-hub: go on' },
+                { admission_id: 'typed', execution_generation: 4, status: 'unknown', text: 'Hi' },
+                { admission_id: 'next', execution_generation: 5, status: 'queued', text: 'Pm-ai-hub: go on' }
+              ]
+            }
+    })
+    await settled()
+    await listeners['plugin.pm-hub.requests.changed']()
+    await settled()
+    assert.deepEqual(
+      called.filter(([, method]) => method === 'prompt.submit').map(([, , params]) => params),
+      status === 'active' ? [{ ...chat, text: 'Go on', submission_id: 'restart-active' }] : []
+    )
+    // The turn that the crash cut off is discarded, but never one the owner typed.
+    assert.deepEqual(
+      called.filter(([, method]) => method === 'prompt.resolve_unknown').map(([, , params]) => params),
+      [{ ...chat, admission_id: 'ours', execution_generation: 3 }]
+    )
+  }
+})
+
+test('a project shows how its work stands, and paused work can be continued', async () => {
+  const work = { state: 'stalled', why: 'Nothing happened.', turns: 3, goal_turns: 100, last_activity: 0, restarted_at: 1, resumed_at: 2 }
+  const { called, projects } = load({
+    rest: async path => (path.endsWith('/continue') ? { request: withGoal() } : { requests: [], projects: [] }),
+    call: () => ({ type: 'send' })
+  })
+  const draw = (changes = {}) =>
+    projects({ projects: [project({ status: 'working', work: { ...work, ...changes } })], files: [], folder: '/f' })
+  assert.match(JSON.stringify(draw()), /Stalled/)
+  rowsOf(draw())[0].props.onClick()
+  assert.match(JSON.stringify(draw()), /Work: Stalled.*Nothing happened\..*3 of 100.*Hermes was restarted at/)
+  assert.equal(button(draw({ state: 'working' }), 'Continue the work').length, 0)
+  button(draw(), 'Continue the work')[0].props.onClick()
+  await settled()
+  assert.ok(called.some(([, method]) => method === 'command.dispatch'))
 })
 
 test('colours come from the theme', () => {
