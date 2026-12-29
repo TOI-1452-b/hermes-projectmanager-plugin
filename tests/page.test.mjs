@@ -184,7 +184,10 @@ test('a change during a running refresh is not missed, and the older answer does
 })
 
 test('a failing refresh keeps the count and does not throw', async () => {
-  const { listeners, shown } = load({ rest: async () => Promise.reject(new Error('offline')) })
+  const { listeners, shown } = load({
+    // Not the roles: that check goes on in the background, into the next tests.
+    rest: async path => (path === '/roles' ? {} : Promise.reject(new Error('offline')))
+  })
   await listeners['plugin.pm-hub.requests.changed']({})
   assert.equal(shown.get('inbox-nav').data.label, 'CEO Inbox')
 })
@@ -769,16 +772,18 @@ test('a server part that stays old is reported, and the agents are not updated a
   assert.equal(last.title, 'Pm-ai-hub is not completely updated')
 })
 
-test('a server part that starts a moment after the page is waited for, and one that never starts is reported', async () => {
+test('failures while the server part starts are waited out, and one that stays is reported', async () => {
   for (const starts of [true, false]) {
     let asked = 0
     const rest = async path => {
-      if (path === '/roles' && (++asked < 3 || !starts)) throw new Error('404: {"detail":"Plugin not found"}')
+      // As seen on a server: not there yet, then the old server part is thrown away, then the new one answers.
+      if (path === '/roles' && ++asked === 1) throw new Error('404: {"detail":"Plugin not found"}')
+      if (path === '/roles' && (asked === 2 || !starts)) throw new Error('500: Internal Server Error')
       return { requests: [], roles, agents: [] }
     }
     const { called } = load({ rest })
     await new Promise(done => setTimeout(done, 100))
-    assert.equal(asked, starts ? 4 : 10)
+    assert.equal(asked, starts ? 3 : 10)
     assert.deepEqual(called.map(([kind]) => kind), starts ? [] : ['notifyError'])
   }
 })

@@ -27,11 +27,11 @@ Checked as well:
 | The project filter of the inbox shows the right lines and counts | Passed |
 | Switching off removes the pages | Passed |
 | Switching off removes the tools of the default agent | Passed with a delay: the first new chat still listed them, the next one did not |
-| Switching on brings everything back, with projects and the open request | Data passed. An error message "Plugin not found" appeared. Fixed in 0.8.3 |
+| Switching on brings everything back, with projects and the open request | Data passed. An error message "Plugin not found" appeared. Fixed in 0.8.4 (0.8.3 was not enough) |
 
 ## What we learned
 
 - The switch in Hermes Market turns off the pages and the tools of the selected agent only. CEO and Project Managers have a switch of their own on their agent page. So they keep their tools, and also their folder wall.
 - Hermes says that a running server keeps a disabled plugin's code until a restart.
-- Hermes switches the page on a moment before the server part. The page now waits for it.
+- When the plugin is switched on, Hermes starts the page before the server part (404), then throws the old server part away before the new one is there (500, "plugin activation has been disposed"). The page now repeats its first check for up to 18 seconds.
 - After the first install the plugin was listed under Installed only after a second reload of the page. The cause is not known.
