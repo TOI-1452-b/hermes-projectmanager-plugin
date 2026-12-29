@@ -52,6 +52,7 @@ const url = code => `data:text/javascript;base64,${Buffer.from(code).toString('b
 const { default: plugin } = await import(
   url(
     source
+      .replace('START_WAIT_MS = 2_000', 'START_WAIT_MS = 1')
       .replace("'@hermes/plugin-sdk'", `'${url(sdk)}'`)
       .replace("'react/jsx-runtime'", `'${url(runtime)}'`)
       .replace("'react'", `'${url(react)}'`)
@@ -766,6 +767,20 @@ test('a server part that stays old is reported, and the agents are not updated a
   assert.deepEqual(saved, ['/agents/pm-a/role'])
   const last = called.filter(([kind]) => kind === 'notify').at(-1)[1]
   assert.equal(last.title, 'Pm-ai-hub is not completely updated')
+})
+
+test('a server part that starts a moment after the page is waited for, and one that never starts is reported', async () => {
+  for (const starts of [true, false]) {
+    let asked = 0
+    const rest = async path => {
+      if (path === '/roles' && (++asked < 3 || !starts)) throw new Error('404: {"detail":"Plugin not found"}')
+      return { requests: [], roles, agents: [] }
+    }
+    const { called } = load({ rest })
+    await new Promise(done => setTimeout(done, 100))
+    assert.equal(asked, starts ? 4 : 10)
+    assert.deepEqual(called.map(([kind]) => kind), starts ? [] : ['notifyError'])
+  }
 })
 
 test('an approved access can get a last day, and only that kind of request asks for one', async () => {

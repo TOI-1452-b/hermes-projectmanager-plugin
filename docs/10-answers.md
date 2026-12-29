@@ -54,3 +54,9 @@ No. A scheduled job runs in a chat of its own, without the Project Manager's con
 - After three restarts without a completed turn in between, the plugin stops trying and asks the owner.
 
 The states are worked out when a page asks for them. A project whose plan was approved before version 0.8 has no goal and shows only its status.
+
+## Tested and not tested
+
+Passed on a real server: the goal over several turns, also with the browser closed, the pause with its inbox line and Continue, and the limit of turns.
+
+Tested only locally, on a real Hermes with shortened times: the recovery after a restart, and a stalled Project Manager. Work over several hours is not tested yet.

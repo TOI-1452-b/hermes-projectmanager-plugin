@@ -1771,10 +1771,26 @@ async function applyRole(rest, agent) {
 }
 
 // The version of this page, the same as in plugin.yaml. After an update Hermes can keep running the old server part.
-const VERSION = '0.8.2'
+const VERSION = '0.8.3'
 
 // One slot, so each message about an update replaces the one before.
 const UPDATE_NOTICE = 'pm-hub-update'
+
+const START_WAIT_MS = 2_000
+
+/** Wait until the server part answers. Hermes switches this page on a moment before it, and says 404 until then. */
+async function serverStarted(rest) {
+  for (let tries = 1; tries < 10; tries++) {
+    try {
+      return await rest('/roles')
+    } catch (error) {
+      if (!reason(error).includes('Plugin not found')) {
+        return
+      }
+      await pause(START_WAIT_MS)
+    }
+  }
+}
 
 async function applyRolesNow(rest, look) {
   const { agents, plugin } = await rest('/roles')
@@ -1998,6 +2014,6 @@ export default {
     ctx.setInterval(refresh, POLL_MS)
     void refresh()
     // A failure must be seen: until it works, an agent may run without the current limits.
-    void attempt(() => applyRoles(ctx.rest, false))
+    void attempt(() => serverStarted(ctx.rest).then(() => applyRoles(ctx.rest, false)))
   }
 }
