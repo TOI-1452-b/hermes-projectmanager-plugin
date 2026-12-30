@@ -670,7 +670,7 @@ _APPROVED = {
                "next. Do not propose it again and do not create anything for it. Tell the owner in one sentence.",
     "plan": "Start the work now, exactly as planned. Use report_status after each step, and submit_result at the end.",
     "result": "The project is finished. Thank the owner in one sentence and stop.",
-    "role": "The role is saved and shows in the Role Hub. Do not propose it again. Tell the owner in one sentence.",
+    "role": "The role is saved and shows under Company · Roles. Do not propose it again. Tell the owner in one sentence.",
     "access": "The folder is open to you now, with everything in it. Use its full path. The owner can end this at any "
               "time. Continue your work.",
     "paused": "",

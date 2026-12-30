@@ -322,7 +322,7 @@ class Backend:
                 if proposal is None:
                     raise HTTPException(409, "This proposal already has an answer.")
                 if not store.vault(path)["connected"]:
-                    raise HTTPException(409, "Connect a vault first. You can do that under Company Projects.")
+                    raise HTTPException(409, "Connect a vault first. You can do that under Company · Projects.")
                 known = {row["project"] for row in store.list_projects(path)}
                 slug = projects.free_name(projects.short_name(proposal["name"]), lambda name:
                                           name in known or projects.folder(home(), name).exists())

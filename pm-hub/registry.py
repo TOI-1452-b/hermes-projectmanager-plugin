@@ -86,7 +86,7 @@ def start_vault_setup(caller: Caller, provider: Literal["onepassword", "bitwarde
         store.await_vault(caller.database, caller.agent, caller.session_id)
     caller.announce("vault.setup", {"provider": provider})
     return {"ok": True, "next": f"The window for {vault.NAMES[provider]} opens in the Webapp. If the owner does not see "
-                                "it: Company Projects, button Connect a vault. Tell the owner to follow the steps there "
+                                "it: Company · Projects, button Connect a vault. Tell the owner to follow the steps there "
                                 "and to press Check again, then end your turn. You get a message when the check passed."}
 
 

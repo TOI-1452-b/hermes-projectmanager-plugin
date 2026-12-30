@@ -368,7 +368,7 @@ class RoleTest(Offline):
                      "You check results.", "Asks the owner."):
             self.assertIn(part, request["body"])
         row = store.answer_request(self.path, request["id"], "approved")
-        self.assertIn("Role Hub", store.answer_message(row))
+        self.assertIn("Company · Roles", store.answer_message(row))
         self.assertEqual(self.names(), [CEO, MANAGER, "reviewer"])
         self.assertIn("already", self.call("propose_role", NEW))
 

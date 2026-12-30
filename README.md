@@ -21,14 +21,14 @@ Back up your Hermes home first. If you already have another plugin named `pm-hub
 2. Open Hermes in the browser and reload the page.
 3. Go to **Hermes Market → Plugins → Installed** and switch on **Pm-ai-hub**. In the classic layout this is **Capabilities → Plugins**. Each browser needs this once.
 
-The sidebar now shows **CEO Inbox**, **Company Projects** and **Role Hub**.
+The sidebar now shows **Company · Inbox**, **Company · Projects** and **Company · Roles**.
 
 ## Start your first project
 
-1. Open **Company Projects** and click **Create the CEO**.
+1. Open **Company · Projects** and click **Create the CEO**.
 2. Click **Connect a vault** and follow the window. It supports 1Password and Bitwarden Secrets Manager (Bitwarden is not tested yet). No new project can start before this works.
 3. Click **Talk to the CEO** and say what you want to achieve.
-4. Open **CEO Inbox** and approve the proposal. This creates the project folder, the brief and the Project Manager, which can take a minute.
+4. Open **Company · Inbox** and approve the proposal. This creates the project folder, the brief and the Project Manager, which can take a minute.
 5. Approve the plan when it arrives in the inbox. The Project Manager starts to work.
 6. Approve the result when it is handed in. The project is then finished.
 
@@ -38,9 +38,9 @@ Never type a password or token into a chat. The vault window shows where it belo
 
 | Page | What you do there |
 |---|---|
-| **CEO Inbox** | Approve, deny or answer what the agents ask |
-| **Company Projects** | Search and filter all projects. Open one for its brief, files, requests and access |
-| **Role Hub** | See what each role may do |
+| **Company · Inbox** | Approve, deny or answer what the agents ask |
+| **Company · Projects** | Search and filter all projects. Open one for its brief, files, requests and access |
+| **Company · Roles** | See what each role may do |
 
 ## What the agents may do
 

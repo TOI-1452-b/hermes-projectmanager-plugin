@@ -37,10 +37,12 @@ The line in the redesign stands above the last unbroken run of plugin entries. W
 
 ## Which icons look related?
 
-The redesign redraws icons in its own pixel style, but only those in a list (`lib/pixel-icons.ts`). `mail` and `organization` are in it, `briefcase` is not. So Company Projects shows the classic icon between two pixel icons. `folder` is in the list. `project` is too, but Kanban uses it.
+The redesign redraws icons in its own pixel style, but only those in a list (`lib/pixel-icons.ts`). `mail` and `organization` are in it, `briefcase` is not. So the projects entry showed a classic icon between two pixel icons. `folder` is in the list. `project` is too, but Kanban uses it.
 
 ## Decisions
 
 - **The ping page, the tool, its route, its event and its table are gone.** The table is dropped when the database is opened. The log of tool calls keeps its old `pm_ping` lines.
 - **The end-to-end check** is now `ask_owner` from two agents to the route the CEO Inbox reads (`tests/test_gateway.py`).
-- **Names, page titles and icons** are unchanged until the owner has confirmed the wording.
+- **Names**: Company · Inbox, Company · Projects and Company · Roles, on the entries and as page titles. The owner chose "Company" as a heading, with this prefix if no heading is possible.
+- **Icons**: `mail`, `folder` and `organization`.
+- **"CEO Inbox" stays in the texts of the agents**, their roles and skills, as the ticket changes no roles. The addresses of the pages stay too.

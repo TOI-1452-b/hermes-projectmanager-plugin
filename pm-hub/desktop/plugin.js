@@ -1,5 +1,5 @@
 /**
- * Pm-ai-hub, page half: the CEO Inbox, Company Projects and the Role Hub, each with a sidebar entry.
+ * Pm-ai-hub, page half: the pages Inbox, Projects and Roles, each with a sidebar entry.
  *
  * Hermes loads this file as it is, without a build step: plain JavaScript, no JSX, and imports only
  * from the plugin SDK and React.
@@ -66,6 +66,7 @@ function OutOfDate() {
 // --- CEO Inbox -----------------------------------------------------------------------------------
 
 const INBOX_PATH = '/ceo-inbox'
+const INBOX_TITLE = 'Company · Inbox'
 const REQUESTS = ['pm-hub', 'requests']
 const INBOX_POLL_MS = 5_000
 
@@ -537,7 +538,7 @@ function InboxPage({ load, refresh, rest }) {
   return jsxs('div', {
     className: 'flex h-full flex-col gap-4 overflow-auto p-6',
     children: [
-      jsx('h1', { className: 'text-lg font-semibold', children: 'CEO Inbox' }),
+      jsx('h1', { className: 'text-lg font-semibold', children: INBOX_TITLE }),
       data && isError ? jsx(OutOfDate, {}) : null,
       body
     ]
@@ -547,6 +548,7 @@ function InboxPage({ load, refresh, rest }) {
 // --- creating an agent -----------------------------------------------------------------------------
 
 const PROJECTS_PATH = '/company-projects'
+const PROJECTS_TITLE = 'Company · Projects'
 const PROJECTS = ['pm-hub', 'projects']
 // Hermes installs its standard plugins for every new agent, and the switch waits for that.
 const CREATE_TIMEOUT_MS = 180_000
@@ -730,8 +732,8 @@ async function needVault(rest) {
     throw new SetupError(
       'create the project',
       connected
-        ? `Hermes cannot read from ${VAULT_NAME[provider]} any more. ${result.detail} Open Company Projects and connect the vault again.`
-        : 'Connect a vault first. You can do that under Company Projects.'
+        ? `Hermes cannot read from ${VAULT_NAME[provider]} any more. ${result.detail} Open ${PROJECTS_TITLE} and connect the vault again.`
+        : `Connect a vault first. You can do that under ${PROJECTS_TITLE}.`
     )
   }
 }
@@ -1605,7 +1607,7 @@ function ProjectsPage({ load, refresh, rest }) {
         jsxs('div', {
           className: 'flex flex-wrap items-center gap-3',
           children: [
-            jsx('h1', { className: 'text-lg font-semibold', children: 'Company Projects' }),
+            jsx('h1', { className: 'text-lg font-semibold', children: PROJECTS_TITLE }),
             jsx('span', { className: 'flex-1' }),
             jsx(CeoBar, { busy, ceo: data.ceo, onCreate: createCeo, onStart: start, setup: data.setup })
           ]
@@ -1649,6 +1651,7 @@ function ProjectsPage({ load, refresh, rest }) {
 // --- Role Hub --------------------------------------------------------------------------------------
 
 const ROLES_PATH = '/role-hub'
+const ROLES_TITLE = 'Company · Roles'
 const ROLES = ['pm-hub', 'roles']
 
 /** Load the plugin's current code for one agent. Hermes keeps the code of each agent on its own, so without this an
@@ -1826,7 +1829,7 @@ function RoleHub({ rest }) {
   return jsxs('div', {
     className: 'flex h-full flex-col gap-4 overflow-auto p-6',
     children: [
-      jsx('h1', { className: 'text-lg font-semibold', children: 'Role Hub' }),
+      jsx('h1', { className: 'text-lg font-semibold', children: ROLES_TITLE }),
       jsx(SearchField, {
         'aria-label': 'Search roles',
         containerClassName: 'w-full max-w-sm',
@@ -1845,6 +1848,9 @@ export default {
   id: 'pm-hub',
   name: 'Pm-ai-hub',
   register(ctx) {
+    // The sidebar has no headings for plugins, so the shared "Company" shows that the three belong together. Their
+    // icons are among those the redesign draws in its own style (briefcase is not).
+
     // Hermes puts the entries of plugins below its own, sorted by `order`. An entry without one counts as 0, so
     // ours are below that to stay together above those of other plugins. We register no order in
     // SIDEBAR_NAV_PREFS_AREA: that would lift ours above Hermes' own, and compete with an order the user set.
@@ -1864,7 +1870,7 @@ export default {
         id: 'inbox-nav',
         area: SIDEBAR_NAV_AREA,
         order: -30,
-        data: { codicon: 'mail', label: count ? `CEO Inbox (${count})` : 'CEO Inbox', path: INBOX_PATH }
+        data: { codicon: 'mail', label: count ? `${INBOX_TITLE} (${count})` : INBOX_TITLE, path: INBOX_PATH }
       })
     }
 
@@ -1897,14 +1903,14 @@ export default {
       {
         id: 'inbox',
         area: ROUTES_AREA,
-        title: 'CEO Inbox',
+        title: INBOX_TITLE,
         data: { path: INBOX_PATH },
         render: () => jsx(InboxPage, { load, refresh, rest: ctx.rest })
       },
       {
         id: 'projects',
         area: ROUTES_AREA,
-        title: 'Company Projects',
+        title: PROJECTS_TITLE,
         data: { path: PROJECTS_PATH },
         render: () => jsx(ProjectsPage, { load, refresh, rest: ctx.rest })
       },
@@ -1912,10 +1918,10 @@ export default {
         id: 'projects-nav',
         area: SIDEBAR_NAV_AREA,
         order: -20,
-        data: { codicon: 'briefcase', label: 'Company Projects', path: PROJECTS_PATH }
+        data: { codicon: 'folder', label: PROJECTS_TITLE, path: PROJECTS_PATH }
       },
-      { id: 'roles', area: ROUTES_AREA, title: 'Role Hub', data: { path: ROLES_PATH }, render: () => jsx(RoleHub, { rest: ctx.rest }) },
-      { id: 'roles-nav', area: SIDEBAR_NAV_AREA, order: -10, data: { codicon: 'organization', label: 'Role Hub', path: ROLES_PATH } }
+      { id: 'roles', area: ROUTES_AREA, title: ROLES_TITLE, data: { path: ROLES_PATH }, render: () => jsx(RoleHub, { rest: ctx.rest }) },
+      { id: 'roles-nav', area: SIDEBAR_NAV_AREA, order: -10, data: { codicon: 'organization', label: ROLES_TITLE, path: ROLES_PATH } }
     ])
     showCount(0)
 

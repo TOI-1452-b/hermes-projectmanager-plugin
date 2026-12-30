@@ -147,14 +147,28 @@ test('empty, failed and out-of-date lists each say so', () => {
   assert.match(text({ data: { roles: [], agents: [] }, isError: true }), /may be out of date/)
 })
 
+test('the three entries share a prefix, and each page has the name of its entry', async () => {
+  const { shown } = load()
+  await settled()
+  globalThis.answer = { data: { requests: [], projects: [], roles: [], agents: [], ceo: null, setup: null } }
+  const names = ['inbox', 'projects', 'roles'].map(id => {
+    globalThis.slot = 0
+    const [heading] = all(shown.get(id).render(), node => node.type === 'h1')
+    assert.equal(heading.props.children, shown.get(`${id}-nav`).data.label)
+    assert.equal(shown.get(id).title, heading.props.children)
+    return heading.props.children
+  })
+  assert.deepEqual(names, ['Company · Inbox', 'Company · Projects', 'Company · Roles'])
+})
+
 test('the sidebar shows how many requests need the owner, and follows an event', async () => {
   const requests = [row(1), row(2), row(3, { status: 'done' })]
   const { listeners, shown } = load({ requests })
   await settled()
-  assert.equal(shown.get('inbox-nav').data.label, 'CEO Inbox (2)')
+  assert.equal(shown.get('inbox-nav').data.label, 'Company · Inbox (2)')
   requests.splice(0)
   await listeners['plugin.pm-hub.requests.changed']({})
-  assert.equal(shown.get('inbox-nav').data.label, 'CEO Inbox')
+  assert.equal(shown.get('inbox-nav').data.label, 'Company · Inbox')
 })
 
 test('a change during a running refresh is not missed, and the older answer does not win', async () => {
@@ -169,7 +183,7 @@ test('a change during a running refresh is not missed, and the older answer does
   await settled()
   replies[0]({ requests: [row(1)], projects: [] })
   await settled()
-  assert.equal(shown.get('inbox-nav').data.label, 'CEO Inbox')
+  assert.equal(shown.get('inbox-nav').data.label, 'Company · Inbox')
 })
 
 test('a failing refresh keeps the count and does not throw', async () => {
@@ -178,7 +192,7 @@ test('a failing refresh keeps the count and does not throw', async () => {
     rest: async path => (path === '/roles' ? {} : Promise.reject(new Error('offline')))
   })
   await listeners['plugin.pm-hub.requests.changed']({})
-  assert.equal(shown.get('inbox-nav').data.label, 'CEO Inbox')
+  assert.equal(shown.get('inbox-nav').data.label, 'Company · Inbox')
 })
 
 test('a line shows priority, project, subject, status, kind and age', () => {
