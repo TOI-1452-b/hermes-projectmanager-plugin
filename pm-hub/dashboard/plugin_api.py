@@ -109,10 +109,6 @@ class Backend:
     def build_router(self, dashboard: DashboardServices) -> APIRouter:
         router = APIRouter()
 
-        @router.get("/pings")
-        def pings() -> dict:
-            return {"pings": store.list_pings(store.database(dashboard.services.profile_home))}
-
         def database() -> Path:
             return store.database(dashboard.services.profile_home)
 

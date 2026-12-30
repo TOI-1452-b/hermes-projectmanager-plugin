@@ -22,12 +22,8 @@ from pathlib import Path
 STARTED = sys.__dict__.setdefault("_pm_hub_started", time.time_ns() // 1_000_000)
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS pings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    agent TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-);
+-- Test rows of versions up to 0.8.4.
+DROP TABLE IF EXISTS pings;
 
 CREATE TABLE IF NOT EXISTS projects (
     slug TEXT PRIMARY KEY,
@@ -240,28 +236,6 @@ def _now() -> int:
 
 # What a project's status becomes when the owner approves its plan or its result.
 _AFTER_APPROVAL = {"plan": "working", "result": "finished"}
-
-
-def add_ping(path: Path, agent: str, session_id: str) -> dict:
-    """Store one ping."""
-    created_at = _now()
-    with _open(path) as connection:
-        cursor = connection.execute(
-            "INSERT INTO pings (agent, session_id, created_at) VALUES (?, ?, ?)",
-            (agent, session_id, created_at),
-        )
-        return {"id": cursor.lastrowid, "agent": agent, "session_id": session_id, "created_at": created_at}
-
-
-def list_pings(path: Path, limit: int = 100) -> list[dict]:
-    """The latest pings, newest first."""
-    if not path.exists():
-        return []
-    with _open(path) as connection:
-        rows = connection.execute(
-            "SELECT id, agent, session_id, created_at FROM pings ORDER BY id DESC LIMIT ?", (limit,)
-        )
-        return [dict(row) for row in rows]
 
 
 def add_project(path: Path, slug: str, name: str) -> None:

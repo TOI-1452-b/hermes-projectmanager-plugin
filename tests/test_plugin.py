@@ -104,29 +104,23 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(store.database(self.root), expected)
         self.assertEqual(store.database(self.root / "profiles" / "agent-a"), expected)
 
-    def test_rows_come_back_newest_first(self):
+    def test_the_pings_of_an_older_database_are_dropped_and_the_rest_stays(self):
         path = store.database(self.root)
-        store.add_ping(path, "default", "s1")
-        newest = store.add_ping(path, "agent-a", "s2")
-        rows = store.list_pings(path)
-        self.assertEqual([row["agent"] for row in rows], ["agent-a", "default"])
-        self.assertEqual(rows[0], newest)
-
-    def test_reading_before_the_first_ping_creates_nothing(self):
-        path = store.database(self.root)
-        self.assertEqual(store.list_pings(path), [])
-        self.assertFalse(path.parent.exists())
-
-    def test_a_database_from_version_0_1_keeps_its_pings(self):
-        path = store.database(self.root)
-        path.parent.mkdir(parents=True)
+        store.add_project(path, "alpha", "Alpha")
+        store.set_agent(path, "anna", MANAGER, "alpha")
+        store.add_request(path, "anna", MANAGER, "alpha", "s1", "approval", "normal", "May I?", "B")
+        everything = store.list_projects, store.list_agents, store.list_requests
+        before = [read(path) for read in everything]
         with sqlite3.connect(path) as old:
             old.execute("CREATE TABLE pings (id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL,"
                         " session_id TEXT NOT NULL, created_at INTEGER NOT NULL)")
             old.execute("INSERT INTO pings (agent, session_id, created_at) VALUES ('default', 's1', 1)")
         old.close()
-        store.add_project(path, "alpha", "Alpha")
-        self.assertEqual(len(store.list_pings(path)), 1)
+        for _ in range(2):  # the second time there is nothing left to drop
+            self.assertEqual([read(path) for read in everything], before)
+        with sqlite3.connect(path) as raw:
+            self.assertEqual(raw.execute("SELECT name FROM sqlite_master WHERE name = 'pings'").fetchall(), [])
+        raw.close()
 
     def test_an_older_database_accepts_the_new_kinds_of_requests(self):
         for version, purposes in (("0.4", "('project', 'plan', 'result')"),
@@ -184,7 +178,7 @@ class LayerTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.home = folder.name
         self.path = store.database(self.home)
-        self.call("pm_ping")
+        self.call("list_projects")
         self.agent = self.last()["agent"]  # the name Hermes' stand-in services call with
         store.add_project(self.path, "alpha", "Alpha")
         store.add_project(self.path, "beta", "Beta")
@@ -203,10 +197,10 @@ class LayerTest(unittest.TestCase):
 
     def test_every_role_and_tool(self):
         may = {
-            None: {"pm_ping"},
-            CEO: {"pm_ping", "list_projects", "get_project", "list_roles", "ask_owner", "propose_project", "update_brief",
+            None: set(),
+            CEO: {"list_projects", "get_project", "list_roles", "ask_owner", "propose_project", "update_brief",
                   "propose_role", "update_role", "start_vault_setup"},
-            MANAGER: {"pm_ping", "list_projects", "get_project", "ask_owner", "submit_plan", "report_status",
+            MANAGER: {"list_projects", "get_project", "ask_owner", "submit_plan", "report_status",
                       "submit_result", "request_access"},
         }
         role = {"description": "D", "folder": "project", "access": "read", "tools": [], "access_method": "M",
@@ -334,33 +328,11 @@ class LayerTest(unittest.TestCase):
         self.assertEqual((self.last()["outcome"], self.last()["result"]), ("failed", "ValueError: broken"))
 
     def test_a_call_that_cannot_be_logged_does_not_run(self):
+        self.be(MANAGER, "alpha")
         with patch.object(store, "start_call", side_effect=sqlite3.OperationalError("disk full")):
             with self.assertRaises(sqlite3.OperationalError):
-                self.call("pm_ping")
-        self.assertEqual(len(store.list_pings(self.path)), 1)  # only the one from setUp
-
-
-class ToolTest(unittest.TestCase):
-    def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.home = folder.name
-        self.services = FakeServices(profile_home=self.home)
-        self.events = self.services.events
-
-    def ping(self):
-        with TestHost(hub.plugin, services=self.services) as host:
-            host.call_tool("pm_ping", {})
-        return store.list_pings(store.database(self.home))
-
-    def test_a_ping_is_stored_and_announced(self):
-        rows = self.ping()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(self.events.emitted, [("ping.added", {"id": rows[0]["id"]})])
-
-    def test_a_failing_event_does_not_lose_the_ping(self):
-        with patch.object(self.events, "emit", side_effect=RuntimeError("no event service")):
-            self.assertEqual(len(self.ping()), 1)
+                self.call("ask_owner", QUESTION)
+        self.assertEqual(store.list_requests(self.path), [])
 
 
 class RequestTest(unittest.TestCase):
@@ -372,8 +344,8 @@ class RequestTest(unittest.TestCase):
         self.home = folder.name
         self.path = store.database(self.home)
         with self.host() as host:
-            host.call_tool("pm_ping", {})
-        self.agent = store.list_pings(self.path)[0]["agent"]  # the name Hermes' stand-in services call with
+            host.call_tool("list_projects", {})
+        self.agent = store.list_calls(self.path)[0]["agent"]  # the name Hermes' stand-in services call with
         store.add_project(self.path, "alpha", "Alpha")
         store.set_agent(self.path, self.agent, MANAGER, "alpha")
 
@@ -408,6 +380,11 @@ class RequestTest(unittest.TestCase):
         row = self.row()
         self.assertEqual([row[k] for k in ("agent", "role", "project", "project_name", "session_id", "status", "priority")],
                          [self.agent, MANAGER, "alpha", "Alpha", "s1", "needs_you", "high"])
+
+    def test_a_failing_event_does_not_lose_the_request(self):
+        with self.host() as host, patch.object(self.events, "emit", side_effect=RuntimeError("no event service")):
+            host.call_tool("ask_owner", QUESTION)
+        self.assertEqual(self.row()["subject"], QUESTION["subject"])
 
     def test_the_same_open_request_is_stored_once(self):
         self.assertEqual(self.ask()["request"], self.ask()["request"])

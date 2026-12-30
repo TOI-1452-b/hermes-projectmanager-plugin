@@ -24,7 +24,7 @@ export const queryClient = { invalidateQueries: query => globalThis.invalidated.
   // Like the real one: a second fetch joins the running one, unless that was cancelled.
   cancelQueries: async () => { globalThis.running = undefined },
   fetchQuery: query => (globalThis.running ??= query.queryFn().finally(() => (globalThis.running = undefined))) }
-export const ROUTES_AREA = 'routes', SIDEBAR_NAV_AREA = 'sidebar.nav', SIDEBAR_NAV_PREFS_AREA = 'prefs'
+export const ROUTES_AREA = 'routes', SIDEBAR_NAV_AREA = 'sidebar.nav'
 export const useQuery = options => { globalThis.query = options; (globalThis.queries ??= []).push(options); return globalThis.answer }
 `
 const runtime = `
@@ -78,12 +78,14 @@ function load({ requests = [], rest, call } = {}) {
   const listeners = {}
   const shown = new Map()
   const called = []
+  const registered = []
   const data = { requests, projects: [{ project: 'alpha', name: 'Alpha' }] }
   globalThis.invalidated = []
   globalThis.states = {}
   globalThis.running = undefined
   globalThis.hostCall = (name, args) => (called.push([name, ...args]), Promise.resolve(call?.(name, ...args)))
   const register = item => {
+    registered.push(item)
     shown.set(item.id, item)
     return () => shown.delete(item.id)
   }
@@ -107,7 +109,7 @@ function load({ requests = [], rest, call } = {}) {
       globalThis.answer = { data: { requests, projects: [], ceo: null, setup: null, ...answer } }
       return draw('projects')
     },
-    text: () => JSON.stringify(draw('page')),
+    registered,
     inbox: () => {
       globalThis.answer = { data }
       return draw('inbox')
@@ -130,32 +132,19 @@ const settled = () => new Promise(done => setTimeout(done, 5))
 
 test('each sidebar entry opens its page', () => {
   const { shown } = load()
-  assert.equal(shown.get('nav').data.path, shown.get('page').data.path)
-  assert.equal(shown.get('inbox-nav').data.path, shown.get('inbox').data.path)
-})
-
-test('the page lists the rows of the REST route', async () => {
-  const { text } = load({ rest: async path => path })
-  globalThis.answer = { data: { pings: [{ id: 1, agent: 'agent-a', session_id: 's1', created_at: 0 }] } }
-  assert.match(text(), /agent-a.*s1.*1970-01-01/)
-  assert.equal(await globalThis.query.queryFn(), '/pings')
-})
-
-test('a new ping refreshes the list', () => {
-  const { listeners, text } = load()
-  text()
-  listeners['plugin.pm-hub.ping.added']({})
-  assert.deepEqual(globalThis.invalidated, [{ queryKey: globalThis.query.queryKey }])
+  for (const id of ['inbox', 'projects', 'roles']) assert.equal(shown.get(`${id}-nav`).data.path, shown.get(id).data.path)
 })
 
 test('empty, failed and out-of-date lists each say so', () => {
-  const { text } = load()
-  globalThis.answer = { data: { pings: [] } }
-  assert.match(text(), /No pings yet/)
-  globalThis.answer = { isError: true }
-  assert.match(text(), /Could not load the pings/)
-  globalThis.answer = { data: { pings: [] }, isError: true }
-  assert.match(text(), /may be out of date/)
+  const { shown } = load()
+  const text = answer => {
+    globalThis.slot = 0
+    globalThis.answer = answer
+    return JSON.stringify(shown.get('roles').render())
+  }
+  assert.match(text({ data: { roles: [], agents: [] } }), /No role matches/)
+  assert.match(text({ isError: true }), /Could not load the roles/)
+  assert.match(text({ data: { roles: [], agents: [] }, isError: true }), /may be out of date/)
 })
 
 test('the sidebar shows how many requests need the owner, and follows an event', async () => {
@@ -659,10 +648,16 @@ test('the Role Hub lists the roles with their access and filters them', () => {
   assert.match(lines()[0], /Project Manager/)
 })
 
-test('our entries come first in the sidebar', () => {
-  const { shown } = load()
-  assert.deepEqual(shown.get('order').data.order, ['pm-hub:inbox-nav', 'pm-hub:projects-nav', 'pm-hub:roles-nav', 'pm-hub:nav'])
-  for (const id of shown.get('order').data.order) assert.ok(shown.has(id.replace('pm-hub:', '')), id)
+test('our entries sit together below those of Hermes and above those of other plugins', async () => {
+  const { registered, shown } = load({ requests: [row(1)] })
+  await settled()
+  assert.ok(registered.length > 3) // the count registered its entry again
+  assert.deepEqual(new Set(registered.map(item => item.area)), new Set(['routes', 'sidebar.nav'])) // no order for others
+  // As Hermes sorts them: by order, 0 without one, and as they came for the same.
+  const others = [{ id: 'other' }, { id: 'kanban', order: 50 }]
+  const nav = [...others, ...[...shown.values()].filter(item => item.area === 'sidebar.nav')]
+  const sorted = nav.sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map(item => item.id)
+  assert.deepEqual(sorted, ['inbox-nav', 'projects-nav', 'roles-nav', 'other', 'kanban'])
 })
 
 for (const [name, agent, setting, soul, applied] of [

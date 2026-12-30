@@ -1,5 +1,5 @@
 /**
- * Pm-ai-hub, page half: the CEO Inbox, Company Projects, the Role Hub and the ping page, each with a sidebar entry.
+ * Pm-ai-hub, page half: the CEO Inbox, Company Projects and the Role Hub, each with a sidebar entry.
  *
  * Hermes loads this file as it is, without a build step: plain JavaScript, no JSX, and imports only
  * from the plugin SDK and React.
@@ -37,7 +37,6 @@ import {
   SelectTrigger,
   SelectValue,
   SIDEBAR_NAV_AREA,
-  SIDEBAR_NAV_PREFS_AREA,
   Tabs,
   TabsList,
   TabsTrigger,
@@ -47,8 +46,6 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
 
-const PATH = '/pm-hub'
-const PINGS = ['pm-hub', 'pings']
 // Events arrive at once, but only from agents running inside the gateway. Polling covers the rest
 // (a terminal chat, a scheduled job) and a dropped connection.
 const POLL_MS = 15_000
@@ -63,77 +60,6 @@ function OutOfDate() {
     className: 'text-xs text-(--ui-text-tertiary)',
     role: 'status',
     children: 'The last refresh failed. This list may be out of date.'
-  })
-}
-
-function PingTable({ pings }) {
-  return jsxs('table', {
-    className: 'w-full border-collapse text-sm',
-    children: [
-      jsx('thead', {
-        className: 'text-xs text-(--ui-text-tertiary)',
-        children: jsxs('tr', {
-          children: ['Agent', 'Session', 'Time'].map(name =>
-            jsx('th', { className: `${CELL} font-medium`, scope: 'col', children: name }, name)
-          )
-        })
-      }),
-      jsx('tbody', {
-        children: pings.map(ping =>
-          jsxs(
-            'tr',
-            {
-              children: [
-                jsx('td', { className: CELL, children: ping.agent }),
-                jsx('td', {
-                  className: `${CELL} break-all font-mono text-xs text-(--ui-text-secondary)`,
-                  children: ping.session_id || 'No session'
-                }),
-                jsx('td', {
-                  className: `${CELL} whitespace-nowrap text-(--ui-text-secondary)`,
-                  children: fmtDateTime.format(new Date(ping.created_at))
-                })
-              ]
-            },
-            ping.id
-          )
-        )
-      })
-    ]
-  })
-}
-
-function HubPage({ rest }) {
-  const { data, isError } = useQuery({
-    queryKey: PINGS,
-    queryFn: () => rest('/pings'),
-    refetchInterval: POLL_MS
-  })
-
-  let body
-
-  if (data?.pings.length) {
-    body = jsx(PingTable, { pings: data.pings })
-  } else if (data) {
-    body = jsx(EmptyState, { title: 'No pings yet', description: 'Ask an agent to ping the hub.' })
-  } else if (isError) {
-    body = jsx(EmptyState, {
-      title: 'Could not load the pings',
-      description: LOAD_HELP
-    })
-  } else {
-    body = jsx(Loader, {})
-  }
-
-  return jsxs('div', {
-    className: 'flex h-full flex-col gap-4 overflow-auto p-6',
-    children: [
-      jsx('h1', { className: 'text-lg font-semibold', children: 'Pm-ai-hub' }),
-      data && isError
-        ? jsx(OutOfDate, {})
-        : null,
-      body
-    ]
   })
 }
 
@@ -1919,9 +1845,9 @@ export default {
   id: 'pm-hub',
   name: 'Pm-ai-hub',
   register(ctx) {
-    ctx.onEvent('plugin.pm-hub.ping.added', () => {
-      void queryClient.invalidateQueries({ queryKey: PINGS })
-    })
+    // Hermes puts the entries of plugins below its own, sorted by `order`. An entry without one counts as 0, so
+    // ours are below that to stay together above those of other plugins. We register no order in
+    // SIDEBAR_NAV_PREFS_AREA: that would lift ours above Hermes' own, and compete with an order the user set.
 
     // A sidebar entry has a label and no counter, so the count goes into the label.
     let removeEntry
@@ -1937,7 +1863,7 @@ export default {
       removeEntry = ctx.register({
         id: 'inbox-nav',
         area: SIDEBAR_NAV_AREA,
-        order: 39,
+        order: -30,
         data: { codicon: 'mail', label: count ? `CEO Inbox (${count})` : 'CEO Inbox', path: INBOX_PATH }
       })
     }
@@ -1985,19 +1911,11 @@ export default {
       {
         id: 'projects-nav',
         area: SIDEBAR_NAV_AREA,
-        order: 40,
+        order: -20,
         data: { codicon: 'briefcase', label: 'Company Projects', path: PROJECTS_PATH }
       },
-      { id: 'page', area: ROUTES_AREA, title: 'Pm-ai-hub', data: { path: PATH }, render: () => jsx(HubPage, { rest: ctx.rest }) },
-      { id: 'nav', area: SIDEBAR_NAV_AREA, order: 42, data: { codicon: 'checklist', label: 'Pm-ai-hub', path: PATH } },
       { id: 'roles', area: ROUTES_AREA, title: 'Role Hub', data: { path: ROLES_PATH }, render: () => jsx(RoleHub, { rest: ctx.rest }) },
-      { id: 'roles-nav', area: SIDEBAR_NAV_AREA, order: 41, data: { codicon: 'organization', label: 'Role Hub', path: ROLES_PATH } },
-      // Our entries come first among those that can move. Chats, Agents and Settings keep their place.
-      {
-        id: 'order',
-        area: SIDEBAR_NAV_PREFS_AREA,
-        data: { order: ['inbox-nav', 'projects-nav', 'roles-nav', 'nav'].map(id => `pm-hub:${id}`) }
-      }
+      { id: 'roles-nav', area: SIDEBAR_NAV_AREA, order: -10, data: { codicon: 'organization', label: 'Role Hub', path: ROLES_PATH } }
     ])
     showCount(0)
 

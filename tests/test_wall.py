@@ -28,8 +28,8 @@ class Offline(unittest.TestCase):
         self.home = Path(folder.name).resolve()
         self.path = store.database(self.home)
         with self.host() as host:
-            host.call_tool("pm_ping", {})
-        self.agent = store.list_pings(self.path)[0]["agent"]
+            host.call_tool("list_projects", {})
+        self.agent = store.list_calls(self.path)[0]["agent"]
         self.projects = self.home / "workspace" / "company" / "projects"
         for slug in ("alpha", "alpha-2", "beta"):
             store.add_project(self.path, slug, slug.title())

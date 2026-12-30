@@ -7,7 +7,6 @@ provides_tools:
   - get_project
   - list_projects
   - list_roles
-  - pm_ping
   - propose_project
   - propose_role
   - report_status

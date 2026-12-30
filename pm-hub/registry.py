@@ -69,14 +69,6 @@ class Caller:
 # --- the tools ---------------------------------------------------------------------------------
 
 
-def pm_ping(caller: Caller) -> dict:
-    """Leave a ping on the Pm-ai-hub page. Use it when the user asks you to ping the hub or to
-    check that Pm-ai-hub works. It records which agent called, in which session, and when."""
-    row = store.add_ping(caller.database, caller.agent, caller.session_id)
-    caller.announce("ping.added", {"id": row["id"]})
-    return {"ok": True, "ping": row}
-
-
 def list_projects(caller: Caller) -> dict:
     """List the Pm-ai-hub projects you may see, each with its Project Manager. The CEO sees every
     project, a Project Manager only its own. These are not Hermes' own coding projects."""
@@ -362,7 +354,6 @@ class Entry:
 
 
 TOOLS = (
-    Entry(pm_ping, "Leave a ping on the Pm-ai-hub page", roles=None),
     Entry(list_projects, "List the Pm-ai-hub projects you may see", roles=frozenset({CEO, PROJECT_MANAGER}),
           grantable=True),
     Entry(get_project, "Read one Pm-ai-hub project", roles=frozenset({CEO, PROJECT_MANAGER}), grantable=True),

@@ -345,24 +345,39 @@ class GatewayTest(Gateway):
         self.assertEqual(tries(outside), (False, False))
         self.assertEqual(self.get(f"{api}/projects/one")[1]["grants"], [])
 
-    def test_pings_from_two_agents_reach_the_page_route(self):
+    def test_requests_from_two_agents_reach_the_ceo_inbox(self):
+        path, route = store.database(HOME), "/api/plugins/pm-hub/requests"
+        store.add_project(path, "delta", "Delta")
+        store.set_agent(path, "default", "ceo")
+        store.set_agent(path, "second", "project-manager", "delta")
+        self.addCleanup(store.remove_agent, path, "default")
+        self.addCleanup(store.remove_agent, path, "second")
         for agent in ("default", "second"):
-            self.chat(agent, ask("pm_ping"))
+            self.chat(agent, ask("ask_owner", {"kind": "approval", "subject": f"Inbox {agent}", "body": "Details."}))
 
-        status, body = self.get("/api/plugins/pm-hub/pings")
-        self.assertEqual(status, 200)
-        self.assertEqual([ping["agent"] for ping in body["pings"]], ["second", "default"])
-        self.assertTrue(all(ping["session_id"] and ping["created_at"] for ping in body["pings"]))
+        def inbox(query=""):
+            status, body = self.get(route + query)
+            self.assertEqual(status, 200)
+            return {(row["agent"], row["project_name"], row["status"], bool(row["session_id"]))
+                    for row in body["requests"] if row["subject"].startswith("Inbox ")}
 
         # The page asks through whichever agent is selected: same rows, or a refusal without the plugin.
-        self.assertEqual(self.get("/api/plugins/pm-hub/pings?profile=second"), (200, body))
-        self.assertEqual(self.get("/api/plugins/pm-hub/pings?profile=without")[0], 404)
-        self.assertEqual(self.get("/api/plugins/pm-hub/pings", login=False)[0], 401)
+        self.assertEqual(inbox(), {("default", None, "needs_you", True), ("second", "Delta", "needs_you", True)})
+        self.assertEqual(inbox("?profile=second"), inbox())
+        self.assertEqual(self.get(f"{route}?profile=without")[0], 404)
+        self.assertEqual(self.get(route, login=False)[0], 401)
 
         # The Webapp gets the page half from the server, copied out of the package.
         root = self.get("/api/desktop-plugins/root")[1]["root"]
         published = Path(root) / "pm-hub" / "plugin.js"
         self.assertEqual(published.read_text(), (PACKAGE / "desktop" / "plugin.js").read_text())
+
+    def test_there_is_no_ping_any_more(self):
+        FakeModel.results.clear()
+        self.chat("second", ask("pm_ping"))
+        self.assertIn("'pm_ping' is not a known tool name", FakeModel.results[-1][1])
+        self.assertEqual([c for c in store.list_calls(store.database(HOME)) if c["tool"] == "pm_ping"], [])
+        self.assertEqual(self.get("/api/plugins/pm-hub/pings")[0], 404)
 
 
 if __name__ == "__main__":
