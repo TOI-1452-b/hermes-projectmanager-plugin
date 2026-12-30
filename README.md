@@ -26,7 +26,7 @@ The sidebar now shows **CEO Inbox**, **Company Projects** and **Role Hub**.
 ## Start your first project
 
 1. Open **Company Projects** and click **Create the CEO**.
-2. Click **Connect a vault** and follow the window. It supports 1Password and Bitwarden Secrets Manager. No new project can start before this works.
+2. Click **Connect a vault** and follow the window. It supports 1Password and Bitwarden Secrets Manager (Bitwarden is not tested yet). No new project can start before this works.
 3. Click **Talk to the CEO** and say what you want to achieve.
 4. Open **CEO Inbox** and approve the proposal. This creates the project folder, the brief and the Project Manager, which can take a minute.
 5. Approve the plan when it arrives in the inbox. The Project Manager starts to work.
@@ -63,11 +63,13 @@ These limits are checked before every tool call, also in subagents. Agents witho
 
 ## Update, switch off, remove
 
-**Update** with the button in Hermes' plugin list. You can also use the terminal, but then restart Hermes afterwards:
+**Update** with the button in Hermes' plugin list. You can also use the terminal:
 
 ```bash
 hermes plugins update pm-hub
 ```
+
+Then reload the page and keep it open for about two minutes, while the CEO and the Project Managers get the current rules. A message tells you when they are done.
 
 **Switch off** in the same place where you switched it on. The pages disappear. The default agent can keep its tools until Hermes restarts, and the CEO and Project Managers each have a switch of their own.
 
@@ -104,3 +106,7 @@ git clone --depth 1 --branch v1.1.1 https://github.com/NousResearch/hermes-agent
 The script uses the Python inside the Hermes Mac app. Set `HERMES_PYTHON` and `HERMES_SITE` to use another one. It works in temporary folders and never touches `~/.hermes`.
 
 Good places to start reading: [how a tool is added](docs/04-answers.md), [the folder limits](docs/07-answers.md) and [the full test run in a real browser](docs/11-acceptance.md).
+
+## Licence
+
+[MIT](LICENSE)
