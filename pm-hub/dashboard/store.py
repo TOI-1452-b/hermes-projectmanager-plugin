@@ -764,19 +764,15 @@ def revoke_grant(path: Path, request: int) -> bool:
 # --- deleting a project (``deletion.py``) ---
 
 
-def _has_tasks(connection: sqlite3.Connection) -> bool:
-    return any(row["name"] == "project" for row in connection.execute("PRAGMA table_info(tasks)"))
-
-
 def count_records(path: Path, slug: str) -> dict:
-    """How many rows belong to a project. ``tasks`` is None when there is no such table."""
+    """How many rows belong to a project."""
     with _open(path) as connection:
         def count(rest: str) -> int:
             return connection.execute(f"SELECT count(*) FROM {rest}", (slug,)).fetchone()[0]
 
         return {"requests": count("owner_requests WHERE project = ?"),
                 "grants": count("grants JOIN owner_requests r ON r.id = request WHERE r.project = ? AND granted_at IS NOT NULL"),
-                "tasks": count("tasks WHERE project = ?") if _has_tasks(connection) else None}
+                "tasks": count("tasks WHERE project = ?")}
 
 
 def agents_elsewhere(path: Path, slug: str) -> set[str]:
@@ -784,7 +780,8 @@ def agents_elsewhere(path: Path, slug: str) -> set[str]:
     with _open(path) as connection:
         return {row["agent"] for row in connection.execute(
             "SELECT agent FROM agents WHERE project IS NOT ?1 UNION SELECT agent FROM work WHERE project != ?1"
-            " UNION SELECT agent FROM owner_requests WHERE project != ?1 UNION SELECT agent FROM setups", (slug,))}
+            " UNION SELECT agent FROM owner_requests WHERE project != ?1 UNION SELECT agent FROM tasks WHERE project != ?1"
+            " UNION SELECT agent FROM setups", (slug,))}
 
 
 def find_deletion(path: Path, slug: str) -> dict | None:
@@ -856,8 +853,8 @@ def close_project_requests(path: Path, slug: str) -> None:
 
 def delete_project_tasks(path: Path, slug: str) -> None:
     with _open(path) as connection:
-        if _has_tasks(connection):
-            connection.execute("DELETE FROM tasks WHERE project = ?", (slug,))
+        connection.execute("DELETE FROM tasks WHERE project = ?", (slug,))
+        connection.execute("DELETE FROM task_news WHERE project = ?", (slug,))
 
 
 def finish_deletion(path: Path, slug: str) -> dict:
@@ -865,8 +862,8 @@ def finish_deletion(path: Path, slug: str) -> dict:
     of_project = "(SELECT id FROM owner_requests WHERE project = ?)"
     with _open(path) as connection:
         connection.execute("BEGIN IMMEDIATE")
-        if _has_tasks(connection):
-            connection.execute("DELETE FROM tasks WHERE project = ?", (slug,))
+        for table in ("tasks", "task_news"):
+            connection.execute(f"DELETE FROM {table} WHERE project = ?", (slug,))
         connection.execute("DELETE FROM work WHERE project = ?", (slug,))
         for table in ("grants", "proposals", "role_proposals"):
             connection.execute(f"DELETE FROM {table} WHERE request IN {of_project}", (slug,))

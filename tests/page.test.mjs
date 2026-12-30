@@ -1082,7 +1082,7 @@ const showArchived = page =>
 const toDelete = changes => ({
   project: 'alpha', name: 'Alpha', deletion: null,
   folder: { path: '/p/alpha', there: true, files: 12, size: 2048, links: 1 },
-  record: { requests: 3, tasks: null, grants: 1, reports: 2 },
+  record: { requests: 3, tasks: 4, grants: 1, reports: 2 },
   agents: [
     { agent: 'pm-alpha', action: 'delete', why: null, chats: 1, jobs: 2, channels: ['telegram'], working: false },
     { agent: 'helper', action: 'keep', why: 'It also works for another project.', chats: 4, jobs: 0, channels: [], working: false }
@@ -1136,15 +1136,13 @@ test('only an archived project can be deleted, in the list and on its page', () 
 test('the window says what goes and what stays before anything is deleted', () => {
   const { draw, sent } = deleting()
   const [goes, stays] = all(draw(), node => node.type === 'ul').slice(-2).map(list => JSON.stringify(list))
-  assert.match(goes, /3 requests, 1 grant, 2 reports/)
+  assert.match(goes, /3 requests, 4 tasks, 1 grant, 2 reports/)
   assert.match(goes, /\/p\/alpha, with 12 files \(2 KB\) and 1 link\. What a link points to stays/)
   assert.match(goes, /Agent pm-alpha, with 1 chat and 2 scheduled jobs.*cut off: telegram.*not working right now/)
-  assert.doesNotMatch(goes, /helper|task/)
+  assert.doesNotMatch(goes, /helper/)
   assert.match(stays, /The CEO \(ceo\).*1 other project.*3 other agents.*Agent helper: It also works for another project/)
   assert.match(JSON.stringify(draw()), /no trash and no undo/)
   assert.deepEqual(sent, [])
-  const tasks = deleting({ preview: toDelete({ record: { requests: 0, tasks: 4, grants: 0, reports: 0 } }) })
-  assert.match(JSON.stringify(tasks.draw()), /4 tasks/)
 })
 
 test('the button needs the exact name, and Enter never deletes', () => {

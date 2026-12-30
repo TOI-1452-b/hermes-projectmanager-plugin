@@ -1968,12 +1968,10 @@ function DeletionPreview({ preview }) {
         lines: [
           `The project record, with ${[
             counted(record.requests, 'request'),
-            record.tasks === null ? '' : counted(record.tasks, 'task'),
+            counted(record.tasks, 'task'),
             counted(record.grants, 'grant'),
             counted(record.reports, 'report')
-          ]
-            .filter(Boolean)
-            .join(', ')}`,
+          ].join(', ')}`,
           folder.there
             ? `The project folder ${folder.path}, with ${counted(folder.files, 'file')} (${fileSize(folder.size)})` +
               (folder.links ? ` and ${counted(folder.links, 'link')}. What a link points to stays` : '')
@@ -1984,7 +1982,7 @@ function DeletionPreview({ preview }) {
       jsx(DeletionList, {
         title: 'This stays',
         lines: [
-          stays.ceo ? `The CEO (${stays.ceo}), with the proposal of this project in its chat and in the CEO Inbox` : 'The proposal of this project in the CEO Inbox',
+          stays.ceo ? `The CEO (${stays.ceo}), with the proposal of this project in its chat and under ${INBOX_TITLE}` : `The proposal of this project under ${INBOX_TITLE}`,
           counted(stays.projects, 'other project'),
           counted(stays.agents, 'other agent'),
           ...agents.filter(row => row.action !== 'delete').map(row => `Agent ${row.agent}: ${row.why}`),
@@ -2361,7 +2359,7 @@ async function applyRole(rest, agent) {
 }
 
 // The version of this page, the same as in plugin.yaml. After an update Hermes can keep running the old server part.
-const VERSION = '0.8.4'
+const VERSION = '0.9.0'
 
 // One slot, so each message about an update replaces the one before.
 const UPDATE_NOTICE = 'pm-hub-update'

@@ -133,7 +133,7 @@ class ServerTest(unittest.TestCase):
         (self.folders / "alpha" / "work" / "link").symlink_to(outside)
         found = self.preview()
         self.assertEqual((found["folder"]["files"], found["folder"]["size"], found["folder"]["links"]), (2, 11, 1))
-        self.assertEqual(found["record"], {"requests": 3, "grants": 1, "tasks": 0 if self.has_tasks() else None, "reports": 0})
+        self.assertEqual(found["record"], {"requests": 3, "grants": 1, "tasks": 0, "reports": 0})
         [agent] = found["agents"]
         self.assertEqual({k: agent[k] for k in ("agent", "action", "chats", "jobs", "channels", "working")},
                          {"agent": "pm-alpha", "action": "delete", "chats": 1, "jobs": 0, "channels": [], "working": False})
@@ -152,24 +152,23 @@ class ServerTest(unittest.TestCase):
         self.assertEqual([line[k] for k in ("project", "plan", "step", "error")], [None] * 4)
         self.assertEqual((line["name"], line["files"], line["agents"], line["finished_at"] > 0), ("Alpha", 2, 1, True))
 
-    def has_tasks(self):
-        with store._open(self.path) as db:
-            return bool(db.execute("PRAGMA table_info(tasks)").fetchall())
-
-    def test_the_tasks_go_when_there_is_such_a_table(self):
-        with store._open(self.path) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects (slug))")
-            # Whatever other columns the table needs.
-            needed = [row for row in db.execute("PRAGMA table_info(tasks)")
-                      if row["notnull"] and row["dflt_value"] is None and row["name"] != "project"]
-            names = ", ".join(["project", *(row["name"] for row in needed)])
-            for slug in ("alpha", "alpha", "alpha-2"):
-                values = [slug, *(1 if row["type"] == "INTEGER" else "x" for row in needed)]
-                db.execute(f"INSERT INTO tasks ({names}) VALUES ({', '.join('?' * len(values))})", values)
+    def test_the_tasks_and_their_news_go(self):
+        for slug in ("alpha", "alpha", "alpha-2"):
+            task, _ = store.add_task(self.path, slug, f"T{len(store.list_tasks(self.path))}", "D", f"pm-{slug}", "")
+            store.change_task(self.path, slug, task["id"], lambda row: {
+                "status": "in_progress", "news": [("ceo", "", f"news of {row['project']}", False)]})
         self.assertEqual(self.preview()["record"]["tasks"], 2)
         self.assertIn("finished", self.run_all())
-        with store._open(self.path) as db:
-            self.assertEqual([r["project"] for r in db.execute("SELECT project FROM tasks")], ["alpha-2"])
+        self.assertEqual([row["project"] for row in store.list_tasks(self.path)], ["alpha-2"])
+        self.assertEqual(store.take_news(self.path, "ceo"), ["news of alpha-2"])
+
+    def test_an_agent_with_a_task_in_another_project_stays(self):
+        store.add_task(self.path, "alpha-2", "T", "D", "pm-alpha", "")
+        [agent] = self.preview()["agents"]
+        self.assertEqual(agent["action"], "keep")
+        self.assertIn("another project", agent["why"])
+        self.assertIn("finished", self.advance(shown=[]))
+        self.assertTrue((self.home / "profiles" / "pm-alpha").exists())
 
     def test_what_the_server_refuses(self):
         for name in ("", "alpha", "Alpha ", "Alpha-2"):
