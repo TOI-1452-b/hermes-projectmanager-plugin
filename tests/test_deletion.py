@@ -133,7 +133,7 @@ class ServerTest(unittest.TestCase):
         (self.folders / "alpha" / "work" / "link").symlink_to(outside)
         found = self.preview()
         self.assertEqual((found["folder"]["files"], found["folder"]["size"], found["folder"]["links"]), (2, 11, 1))
-        self.assertEqual(found["record"], {"requests": 3, "grants": 1, "tasks": None, "reports": 0})
+        self.assertEqual(found["record"], {"requests": 3, "grants": 1, "tasks": 0 if self.has_tasks() else None, "reports": 0})
         [agent] = found["agents"]
         self.assertEqual({k: agent[k] for k in ("agent", "action", "chats", "jobs", "channels", "working")},
                          {"agent": "pm-alpha", "action": "delete", "chats": 1, "jobs": 0, "channels": [], "working": False})
@@ -152,10 +152,20 @@ class ServerTest(unittest.TestCase):
         self.assertEqual([line[k] for k in ("project", "plan", "step", "error")], [None] * 4)
         self.assertEqual((line["name"], line["files"], line["agents"], line["finished_at"] > 0), ("Alpha", 2, 1, True))
 
+    def has_tasks(self):
+        with store._open(self.path) as db:
+            return bool(db.execute("PRAGMA table_info(tasks)").fetchall())
+
     def test_the_tasks_go_when_there_is_such_a_table(self):
         with store._open(self.path) as db:
-            db.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects (slug))")
-            db.executemany("INSERT INTO tasks (project) VALUES (?)", [("alpha",), ("alpha",), ("alpha-2",)])
+            db.execute("CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects (slug))")
+            # Whatever other columns the table needs.
+            needed = [row for row in db.execute("PRAGMA table_info(tasks)")
+                      if row["notnull"] and row["dflt_value"] is None and row["name"] != "project"]
+            names = ", ".join(["project", *(row["name"] for row in needed)])
+            for slug in ("alpha", "alpha", "alpha-2"):
+                values = [slug, *(1 if row["type"] == "INTEGER" else "x" for row in needed)]
+                db.execute(f"INSERT INTO tasks ({names}) VALUES ({', '.join('?' * len(values))})", values)
         self.assertEqual(self.preview()["record"]["tasks"], 2)
         self.assertIn("finished", self.run_all())
         with store._open(self.path) as db:
