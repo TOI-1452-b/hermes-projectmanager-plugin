@@ -48,6 +48,7 @@ check update "$python" tests/test_update.py -v
 check setup "$python" tests/test_setup.py -v
 check work "$python" tests/test_work.py -v
 check vault "$python" tests/test_vault.py -v
+check deletion "$python" tests/test_deletion.py -v
 
 failed=0
 for i in "${!names[@]}"; do

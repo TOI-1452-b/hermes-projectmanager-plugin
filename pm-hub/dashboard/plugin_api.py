@@ -25,6 +25,7 @@ projects = _load("projects")
 roles = _load("roles")
 vault = _load("vault")
 work = _load("work")
+deletion = _load("deletion")
 
 _LIMITS = roles.BUILT_IN[roles.PROJECT_MANAGER]
 
@@ -46,6 +47,13 @@ class Answer(BaseModel):
 
 class Priority(BaseModel):
     priority: Literal["urgent", "high", "normal"]
+
+
+class Deletion(BaseModel):
+    name: str  # what the owner typed
+    agents: list[str]  # the agents the owner saw in the preview
+    did: str | None = None  # what the page has just tried: "stop", or "agent:" with the name
+    error: str | None = None  # why that failed
 
 
 class Setup(BaseModel):
@@ -201,13 +209,15 @@ class Backend:
             path, root = database(), home()
             agents = {row["agent"]: row for row in store.list_agents(path)}
             states, _ = look_at_work(path)
+            deletions = {row["project"]: row for row in store.list_deletions(path)}
             ceo = next((row for row in agents.values() if row["role"] == "ceo"), None)
             setup = next((row for row in store.list_setups(path) if row["request"] is None), None)
             return {
                 "vault": store.vault(path),
                 "ceo": ceo and {**ceo, "start": _first_message(root, ceo)},
                 "setup": setup and setup_state(setup),
-                "projects": [{**row, "work": states.get(row["project"]), "start": row["project_manager"] and
+                "projects": [{**row, "work": states.get(row["project"]),
+                              "deletion": deletion.state(deletions.get(row["project"])), "start": row["project_manager"] and
                               _first_message(root, agents[row["project_manager"]], row)}
                              for row in store.list_projects(path)],
             }
@@ -249,9 +259,47 @@ class Backend:
                 line = store.ask_to_continue(path, slug, "PM paused, continue?", "You continued it from the project page.")
             return changed(line and store.answer_request(path, line["id"], "approved"), "This work is not paused.")
 
+        # --- deleting a project. No agent has a tool for it.
+
+        @router.get("/projects/{slug}/deletion")
+        def deletion_preview(slug: str) -> dict:
+            try:
+                return deletion.preview(store, database(), home(), find_project(slug))
+            except (deletion.Refused, OSError) as error:
+                raise HTTPException(409, str(error)) from error
+
+        @router.post("/projects/{slug}/deletion")
+        def delete_project(slug: str, body: Deletion) -> dict:
+            try:
+                result = deletion.advance(store, database(), home(), find_project(slug), body.name, body.agents, body.did,
+                                          body.error)
+            except deletion.Refused as error:
+                raise HTTPException(409, str(error)) from error
+            announce("projects.changed")
+            announce("requests.changed")
+            return result
+
+        @router.post("/projects/{slug}/download")
+        def pack_files(slug: str) -> dict:
+            find_project(slug)
+            try:
+                return deletion.pack(home(), slug)
+            except (deletion.Refused, OSError) as error:
+                raise HTTPException(409, str(error)) from error
+
+        @router.get("/projects/{slug}/download/{ident}")
+        def packed_files(slug: str, ident: str, part: int) -> dict:
+            find_project(slug)
+            try:
+                return {"base64": deletion.fetch(home(), slug, ident, part)}
+            except OSError as error:
+                raise HTTPException(404, "This download is not there any more. Start it again.") from error
+
         @router.post("/projects/{slug}/{change}")
         def archive(slug: str, change: Literal["archive", "reopen"]) -> dict:
             find_project(slug)
+            if store.find_deletion(database(), slug):
+                raise HTTPException(409, "The deletion of this project has begun, so it can only be finished.")
             store.archive_project(database(), slug, change == "archive")
             announce("projects.changed")
             job = next((row for row in store.list_work(database()) if row["project"] == slug), None)

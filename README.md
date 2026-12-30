@@ -61,6 +61,14 @@ These limits are checked before every tool call, also in subagents. Agents witho
 - **Keep approvals switched on in Hermes.** Without them, calls to connected services run without asking you.
 - **A denial is an instruction, not a lock.** The folder limits are enforced, but a "no" to a question relies on the agent following it.
 
+## Delete a project
+
+Archive the project first. Then **Delete project** appears on its page and in the Archived list. The window shows what goes and what stays, offers all files as one download, and asks you to type the project's name.
+
+This deletes the project's record, its folder, and the agents Pm-ai-hub created for it, with their chats and scheduled jobs. **There is no trash and no undo.** Other agents, other projects and files outside the folder stay. So does the log of tool calls, which can hold short pieces of what the agents wrote.
+
+If a step fails, the project is marked **Deletion incomplete**. **Try again** goes on where it stopped.
+
 ## Update, switch off, remove
 
 **Update** with the button in Hermes' plugin list. You can also use the terminal:

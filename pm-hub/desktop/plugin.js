@@ -1066,9 +1066,10 @@ function fileSize(bytes) {
   return bytes < 1024 ? `${bytes} B` : bytes < 1024 ** 2 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`
 }
 
-function saveFile({ base64, name }) {
-  const bytes = Uint8Array.from(atob(base64), letter => letter.charCodeAt(0))
-  const address = URL.createObjectURL(new Blob([bytes]))
+const bytesOf = base64 => Uint8Array.from(atob(base64), letter => letter.charCodeAt(0))
+
+function saveFile({ base64, name, parts = [bytesOf(base64)] }) {
+  const address = URL.createObjectURL(new Blob(parts))
   const link = Object.assign(document.createElement('a'), { download: name, href: address })
 
   link.click()
@@ -1129,7 +1130,8 @@ const PROJECT_FILTER = {
   archived: { label: 'Archived', none: 'No archived projects', has: row => Boolean(row.archived_at) }
 }
 
-const statusOf = project => (project.archived_at ? 'Archived' : PROJECT_STATUS[stateOf(project)])
+const statusOf = project =>
+  project.deletion ? DELETION_INCOMPLETE : project.archived_at ? 'Archived' : PROJECT_STATUS[stateOf(project)]
 
 const PROJECT_COLUMNS = [
   { id: 'name', label: 'Project', opens: true, cell: row => row.name, title: row => row.name, sort: row => row.name },
@@ -1173,7 +1175,11 @@ const PROJECT_COLUMNS = [
     id: 'status',
     label: 'Status',
     width: '9rem',
-    cell: row => jsx(Badge, { variant: row.archived_at ? 'muted' : PROJECT_BADGE[stateOf(row)], children: statusOf(row) }),
+    cell: row =>
+      jsx(Badge, {
+        variant: row.deletion ? 'destructive' : row.archived_at ? 'muted' : PROJECT_BADGE[stateOf(row)],
+        children: statusOf(row)
+      }),
     sort: statusOf
   }
 ]
@@ -1196,7 +1202,7 @@ function projectRows(projects, requests) {
     .sort((a, b) => (b.needs_you > 0) - (a.needs_you > 0) || b.updated_at - a.updated_at)
 }
 
-function ProjectList({ beside, filter, hasCeo, kept, onFilter, onOpen, projects, requests }) {
+function ProjectList({ beside, filter, hasCeo, kept, onDelete, onFilter, onOpen, projects, requests }) {
   const rows = projectRows(projects, requests)
   const first = hasCeo
     ? 'Tell the CEO what you want to achieve.'
@@ -1207,7 +1213,7 @@ function ProjectList({ beside, filter, hasCeo, kept, onFilter, onOpen, projects,
   }
 
   return jsx(SearchTable, {
-    columns: PROJECT_COLUMNS,
+    columns: filter === 'archived' ? [...PROJECT_COLUMNS, deleteColumn(onDelete)] : PROJECT_COLUMNS,
     empty: jsx(EmptyState, { title: PROJECT_FILTER[filter].none, description: filter === 'all' ? first : undefined }),
     kept,
     keyOf: row => row.project,
@@ -1702,7 +1708,7 @@ function Work({ onContinue, project }) {
   })
 }
 
-function ProjectPage({ inbox, onArchive, onBack, onContinue, onRevoke, onStart, project, rest }) {
+function ProjectPage({ inbox, onArchive, onBack, onContinue, onDelete, onRevoke, onStart, project, rest }) {
   const [tab, setTab] = useState('overview')
   const [file, setFile] = useState(null)
   const { data, isError } = useQuery({
@@ -1783,6 +1789,7 @@ function ProjectPage({ inbox, onArchive, onBack, onContinue, onRevoke, onStart, 
           jsx('h1', { className: 'text-lg font-semibold', children: project.name }),
           jsx(Badge, { variant: PROJECT_BADGE[stateOf(project)], children: PROJECT_STATUS[stateOf(project)] }),
           project.archived_at ? jsx(Badge, { variant: 'muted', children: 'Archived' }) : null,
+          project.deletion ? jsx(Badge, { variant: 'destructive', children: DELETION_INCOMPLETE }) : null,
           jsx('span', { className: 'flex-1' }),
           project.project_manager
             ? jsx(ChatButton, {
@@ -1792,12 +1799,15 @@ function ProjectPage({ inbox, onArchive, onBack, onContinue, onRevoke, onStart, 
                 start: project.start
               })
             : null,
-          jsx(Button, {
-            onClick: () => onArchive(project),
-            size: 'sm',
-            variant: 'secondary',
-            children: project.archived_at ? 'Reopen' : 'Archive'
-          })
+          project.deletion
+            ? null
+            : jsx(Button, {
+                onClick: () => onArchive(project),
+                size: 'sm',
+                variant: 'secondary',
+                children: project.archived_at ? 'Reopen' : 'Archive'
+              }),
+          jsx(DeleteButton, { onDelete, project })
         ]
       }),
       jsx(Tabs, {
@@ -1835,6 +1845,306 @@ function ProjectPage({ inbox, onArchive, onBack, onContinue, onRevoke, onStart, 
   })
 }
 
+// --- deleting a project ----------------------------------------------------------------------------
+
+const DELETION_INCOMPLETE = 'Deletion incomplete'
+// Counting, packing and deleting many files takes a while. Hermes itself ends a request to a plugin after 60 seconds.
+const DELETE_TIMEOUT_MS = 70_000
+// The steps of the server, in its order: what each one is, and what is true when it is done.
+const DELETION_STEPS = {
+  check: ['Check that nobody works on the project', 'Checked: nobody works on the project'],
+  stop: ['Stop goals and scheduled jobs', 'Goals and scheduled jobs stopped'],
+  grants: ['Revoke the grants', 'Grants revoked'],
+  requests: ['Close the open requests', 'Open requests closed'],
+  tasks: ['Delete the tasks', 'Tasks deleted'],
+  agents: ['Delete the agents', 'Agents deleted'],
+  folder: ['Delete the project folder', 'Project folder deleted'],
+  record: ['Delete the project record', 'Project record deleted']
+}
+
+const counted = (number, one, many = `${one}s`) => `${number} ${number === 1 ? one : many}`
+
+/** What the server cannot do by itself: pause goals and scheduled jobs. It checks afterwards that they stand still. */
+async function stopWork({ goals, jobs }) {
+  for (const goal of goals) {
+    await setGoal(goal)
+  }
+
+  for (const { agent, id } of jobs) {
+    await host.request('cron.manage', { action: 'pause', name: id, profile: agent })
+  }
+}
+
+/** Delete a project. The server decides each step and does most of them. It hands back what only a page can do, and
+ *  looks for itself whether that worked. */
+async function deleteProject(rest, project, name, agents) {
+  let done = {}
+
+  for (;;) {
+    const answer = await rest(`/projects/${project}/deletion`, {
+      method: 'POST',
+      body: { name, agents, ...done },
+      timeoutMs: DELETE_TIMEOUT_MS
+    })
+    const { todo } = answer
+
+    if (!todo) {
+      return answer
+    }
+
+    done = { did: todo.agent ? `agent:${todo.agent}` : 'stop' }
+
+    try {
+      // The same call that Hermes' own Agents view makes.
+      await (todo.agent ? host.deleteProfile(todo.agent) : stopWork(todo.stop))
+    } catch (error) {
+      done.error = reason(error)
+    }
+  }
+}
+
+/** The whole project folder as one file. It comes in parts, so that a large folder works too. */
+async function downloadAll(rest, project) {
+  const { id, name, parts: count } = await rest(`/projects/${project}/download`, {
+    method: 'POST',
+    timeoutMs: DELETE_TIMEOUT_MS
+  })
+  const parts = []
+
+  for (let part = 0; part < count; part++) {
+    parts.push(bytesOf((await rest(`/projects/${project}/download/${id}?part=${part}`, { timeoutMs: DELETE_TIMEOUT_MS })).base64))
+  }
+
+  saveFile({ name, parts })
+}
+
+function DeleteButton({ onDelete, project }) {
+  return project.archived_at
+    ? jsx(Button, {
+        onClick: () => onDelete(project),
+        size: 'sm',
+        variant: 'destructive',
+        children: project.deletion ? 'Try again' : 'Delete project'
+      })
+    : null
+}
+
+const deleteColumn = onDelete => ({
+  id: 'delete',
+  label: 'Delete',
+  width: '8.5rem',
+  bare: true,
+  own: true,
+  cell: project => jsx(DeleteButton, { onDelete, project })
+})
+
+function DeletionList({ lines, title }) {
+  return jsx(Section, {
+    title,
+    children: jsx('ul', {
+      className: 'flex list-disc flex-col gap-1 pl-5 text-sm wrap-anywhere',
+      children: lines.filter(Boolean).map(line => jsx('li', { children: line }, line))
+    })
+  })
+}
+
+/** One agent that goes, with what goes with it and what reaches outside. */
+function agentLine({ agent, channels, chats, jobs, working }) {
+  return [
+    `Agent ${agent}, with ${counted(chats, 'chat')} and ${counted(jobs, 'scheduled job')}`,
+    channels.length ? `. Its messaging channels are cut off: ${channels.join(', ')}` : '. No messaging channels',
+    working ? '. It is working right now, so the project cannot be deleted yet.' : '. It is not working right now.'
+  ].join('')
+}
+
+function DeletionPreview({ preview }) {
+  const { agents, folder, record, stays } = preview
+  const going = agents.filter(row => row.action === 'delete')
+
+  return jsxs(Fragment, {
+    children: [
+      jsx(DeletionList, {
+        title: 'This is deleted',
+        lines: [
+          `The project record, with ${[
+            counted(record.requests, 'request'),
+            record.tasks === null ? '' : counted(record.tasks, 'task'),
+            counted(record.grants, 'grant'),
+            counted(record.reports, 'report')
+          ]
+            .filter(Boolean)
+            .join(', ')}`,
+          folder.there
+            ? `The project folder ${folder.path}, with ${counted(folder.files, 'file')} (${fileSize(folder.size)})` +
+              (folder.links ? ` and ${counted(folder.links, 'link')}. What a link points to stays` : '')
+            : `The project folder ${folder.path} is already gone`,
+          ...going.map(agentLine)
+        ]
+      }),
+      jsx(DeletionList, {
+        title: 'This stays',
+        lines: [
+          stays.ceo ? `The CEO (${stays.ceo}), with the proposal of this project in its chat and in the CEO Inbox` : 'The proposal of this project in the CEO Inbox',
+          counted(stays.projects, 'other project'),
+          counted(stays.agents, 'other agent'),
+          ...agents.filter(row => row.action !== 'delete').map(row => `Agent ${row.agent}: ${row.why}`),
+          'All files outside the project folder',
+          'The log of tool calls, and one line about this deletion: name, date, number of files and agents'
+        ]
+      })
+    ]
+  })
+}
+
+/** Where a deletion stopped, and what is gone already. */
+function DeletionFailed({ done, error, removed, step }) {
+  return jsxs('div', {
+    className: 'flex flex-col gap-2',
+    role: 'alert',
+    children: [
+      jsx('p', { className: 'text-sm font-semibold text-destructive', children: DELETION_INCOMPLETE }),
+      jsx('p', {
+        className: 'text-sm wrap-anywhere',
+        children: step ? `This step failed: ${DELETION_STEPS[step][0]}. ${error}` : 'It was interrupted.'
+      }),
+      jsx(DeletionList, {
+        title: 'Already done',
+        lines: [...done.map(name => DELETION_STEPS[name][1]), ...removed.map(agent => `Agent ${agent} deleted`)]
+      })
+    ]
+  })
+}
+
+/** Preview, download, typed name, deletion and its result, in one window. Not a ConfirmDialog: that one confirms on
+ *  Enter. */
+function DeleteDialog({ onClose, project, refresh, rest }) {
+  const [typed, setTyped] = useState('')
+  const [busy, setBusy] = useState('')
+  const [problem, setProblem] = useState('')
+  const [finished, setFinished] = useState(null)
+  const { data, error, isError, refetch } = useQuery({
+    queryKey: [...PROJECTS, project.project, 'deletion'],
+    queryFn: () => rest(`/projects/${project.project}/deletion`, { timeoutMs: DELETE_TIMEOUT_MS }),
+    enabled: !busy && !finished,
+    // Always counted now, never an older answer.
+    gcTime: 0,
+    refetchOnMount: 'always',
+    staleTime: 0
+  })
+  const going = data ? data.agents.filter(row => row.action === 'delete').map(row => row.agent) : []
+  const label = `Delete project and ${counted(going.length, 'agent')}`
+
+  const run = async (what, work) => {
+    setProblem('')
+    setBusy(what)
+
+    try {
+      await work()
+    } catch (failure) {
+      setProblem(reason(failure))
+    }
+
+    setBusy('')
+  }
+
+  const remove = () =>
+    run('delete', async () => {
+      let answer
+
+      try {
+        answer = await deleteProject(rest, project.project, typed, going)
+        setFinished(answer.finished || null)
+      } finally {
+        await refresh()
+
+        if (!answer?.finished) {
+          await refetch()
+        }
+      }
+    })
+
+  const body = finished
+    ? jsx('p', {
+        className: 'text-sm',
+        role: 'status',
+        children: `${finished.name} is deleted, with ${counted(finished.files, 'file')} and ${counted(finished.agents, 'agent')}.`
+      })
+    : data
+      ? jsxs(Fragment, {
+          children: [
+            data.deletion && busy !== 'delete' ? jsx(DeletionFailed, data.deletion) : null,
+            jsx(DeletionPreview, { preview: data }),
+            jsx('p', {
+              className: 'text-sm font-semibold',
+              children: 'This is final. There is no trash and no undo. Download the files first if you may need them.'
+            }),
+            jsxs('label', {
+              className: 'flex flex-col gap-1 text-sm',
+              children: [
+                `Type the name of the project to delete it: ${data.name}`,
+                jsx(Input, {
+                  autoComplete: 'off',
+                  disabled: Boolean(busy),
+                  onChange: event => setTyped(event.target.value),
+                  spellCheck: false,
+                  value: typed
+                })
+              ]
+            })
+          ]
+        })
+      : isError
+        ? jsx('p', { className: 'text-sm wrap-anywhere', role: 'alert', children: reason(error) })
+        : jsx(Loader, {})
+
+  return jsx(Dialog, {
+    // It cannot be closed while it deletes: closing would stop it half way.
+    onOpenChange: open => open || busy === 'delete' || onClose(),
+    open: true,
+    children: jsxs(DialogContent, {
+      className: 'max-w-xl',
+      children: [
+        jsx(DialogHeader, { children: jsx(DialogTitle, { children: `Delete ${project.name}` }) }),
+        jsx('div', { className: 'flex flex-col gap-4 overflow-auto', style: { maxHeight: '60vh' }, tabIndex: 0, children: body }),
+        problem ? jsx('p', { className: 'text-sm wrap-anywhere text-destructive', role: 'alert', children: problem }) : null,
+        jsxs('div', {
+          className: 'flex flex-wrap justify-end gap-2',
+          children: [
+            data?.folder.there && !finished
+              ? jsx(Button, {
+                  disabled: Boolean(busy),
+                  onClick: () => run('download', () => downloadAll(rest, project.project)),
+                  size: 'sm',
+                  variant: 'secondary',
+                  children: busy === 'download' ? 'Packing the files…' : 'Download all files'
+                })
+              : null,
+            jsx(Button, {
+              disabled: busy === 'delete',
+              onClick: onClose,
+              size: 'sm',
+              variant: 'secondary',
+              children: finished ? 'Close' : 'Cancel'
+            }),
+            data && !finished
+              ? jsx(Button, {
+                  disabled: Boolean(busy) || typed !== data.name,
+                  onClick: remove,
+                  // Enter never deletes, also not when this button has the focus.
+                  onKeyDown: event => event.key === 'Enter' && event.preventDefault(),
+                  size: 'sm',
+                  type: 'button',
+                  variant: 'destructive',
+                  children: busy === 'delete' ? 'Deleting…' : data.deletion ? `Try again: ${label}` : label
+                })
+              : null
+          ]
+        })
+      ]
+    })
+  })
+}
+
 // The vault window: which vault it shows, or null when it is closed. Kept outside the page, because the CEO can
 // open it while another page is shown.
 let vaultWindow = null
@@ -1869,6 +2179,7 @@ function VaultBar({ onOpen, vault }) {
 function ProjectsPage({ load, refresh, rest, storage }) {
   const [vaultOpen, setVaultOpen] = useState(vaultWindow)
   const [open, setOpen] = useState(null)
+  const [deleting, setDeleting] = useState(null)
   // Kept here, so that they are still there after a look at one project.
   const [filter, setFilter] = useState('all')
   const view = useState(NO_VIEW)
@@ -1931,6 +2242,7 @@ function ProjectsPage({ load, refresh, rest, storage }) {
       onContinue: row =>
         attempt(async () => deliver((await post(rest, `/projects/${row.project}/continue`)).request)).then(refresh),
       onBack: () => setOpen(null),
+      onDelete: setDeleting,
       onRevoke: grant => attempt(() => post(rest, `/grants/${grant.request}/revoke`)).then(refresh),
       onStart: start,
       project,
@@ -1964,6 +2276,7 @@ function ProjectsPage({ load, refresh, rest, storage }) {
               filter,
               hasCeo: Boolean(data.ceo),
               kept: view,
+              onDelete: setDeleting,
               onFilter: setFilter,
               onOpen: setOpen,
               projects: data.projects,
@@ -1982,6 +2295,7 @@ function ProjectsPage({ load, refresh, rest, storage }) {
     children: [
       data && isError ? jsx(OutOfDate, {}) : null,
       body,
+      deleting ? jsx(DeleteDialog, { onClose: () => setDeleting(null), project: deleting, refresh, rest }) : null,
       vaultOpen
         ? jsx(VaultDialog, {
             onClose: () => openVault(null),

@@ -188,6 +188,22 @@ CREATE TABLE IF NOT EXISTS task_news (
     read_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS unread_news ON task_news (agent) WHERE read_at IS NULL;
+
+-- Deleted projects, one row each, never removed. When finished_at is set this is the log line: the name, the date and
+-- two numbers, no content. Before that the deletion is incomplete, and project, plan, step and error say how it stands.
+CREATE TABLE IF NOT EXISTS deletions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT UNIQUE,
+    name TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    files INTEGER,
+    agents INTEGER,
+    plan TEXT,
+    step TEXT,
+    error TEXT,
+    CHECK ((finished_at IS NULL) = (project IS NOT NULL))
+);
 """
 
 _PURPOSES = "purpose IN ('project', 'plan', 'result', 'role', 'access', 'paused')"
@@ -202,7 +218,9 @@ _ADDED = {
         "archived_at": "INTEGER",
     },
     # The agent's main chat, when its first message was sent, and the version of the role it was set up with.
-    "agents": {"chat_session": "TEXT", "started_at": "INTEGER", "role_version": "TEXT"},
+    # created_here: whether a setup created the agent. Up to version 0.8.4 only a setup ever wrote a row.
+    "agents": {"chat_session": "TEXT", "started_at": "INTEGER", "role_version": "TEXT",
+               "created_here": "INTEGER NOT NULL DEFAULT 1"},
     # What an approval of this request changes. NULL for ask_owner.
     "owner_requests": {"purpose": f"TEXT CHECK ({_PURPOSES})"},
 }
@@ -305,10 +323,11 @@ def archive_project(path: Path, slug: str, archived: bool) -> bool:
 
 
 def set_agent(path: Path, agent: str, role: str, project: str | None = None) -> None:
-    """Give an agent its role, replacing the one it had."""
+    """Give an agent its role, replacing the one it had. An agent that gets its first role here was not created by
+    a setup, so it is never deleted with a project."""
     with _open(path) as connection:
         connection.execute(
-            "INSERT INTO agents (agent, role, project) VALUES (?, ?, ?)"
+            "INSERT INTO agents (agent, role, project, created_here) VALUES (?, ?, ?, 0)"
             " ON CONFLICT (agent) DO UPDATE SET role = excluded.role, project = excluded.project",
             (agent, role, project),
         )
@@ -740,6 +759,123 @@ def revoke_grant(path: Path, request: int) -> bool:
     with _open(path) as connection:
         return bool(connection.execute("UPDATE grants SET revoked_at = ? WHERE request = ? AND granted_at IS NOT NULL"
                                        " AND revoked_at IS NULL", (_now(), request)).rowcount)
+
+
+# --- deleting a project (``deletion.py``) ---
+
+
+def _has_tasks(connection: sqlite3.Connection) -> bool:
+    return any(row["name"] == "project" for row in connection.execute("PRAGMA table_info(tasks)"))
+
+
+def count_records(path: Path, slug: str) -> dict:
+    """How many rows belong to a project. ``tasks`` is None when there is no such table."""
+    with _open(path) as connection:
+        def count(rest: str) -> int:
+            return connection.execute(f"SELECT count(*) FROM {rest}", (slug,)).fetchone()[0]
+
+        return {"requests": count("owner_requests WHERE project = ?"),
+                "grants": count("grants JOIN owner_requests r ON r.id = request WHERE r.project = ? AND granted_at IS NOT NULL"),
+                "tasks": count("tasks WHERE project = ?") if _has_tasks(connection) else None}
+
+
+def agents_elsewhere(path: Path, slug: str) -> set[str]:
+    """The agents that any table names for another project, or that are being created right now."""
+    with _open(path) as connection:
+        return {row["agent"] for row in connection.execute(
+            "SELECT agent FROM agents WHERE project IS NOT ?1 UNION SELECT agent FROM work WHERE project != ?1"
+            " UNION SELECT agent FROM owner_requests WHERE project != ?1 UNION SELECT agent FROM setups", (slug,))}
+
+
+def find_deletion(path: Path, slug: str) -> dict | None:
+    """The unfinished deletion of a project."""
+    with _open(path) as connection:
+        row = connection.execute("SELECT * FROM deletions WHERE project = ?", (slug,)).fetchone()
+        return {**dict(row), "plan": json.loads(row["plan"])} if row else None
+
+
+def list_deletions(path: Path) -> list[dict]:
+    """The log of deleted projects, with the unfinished ones."""
+    with _open(path) as connection:
+        return [{**dict(row), "plan": json.loads(row["plan"] or "null")}
+                for row in connection.execute("SELECT * FROM deletions ORDER BY id")]
+
+
+def begin_deletion(path: Path, slug: str, name: str, agents: list[str]) -> None:
+    with _open(path) as connection:
+        connection.execute("INSERT INTO deletions (project, name, started_at, plan) VALUES (?, ?, ?, ?)",
+                           (slug, name, _now(), json.dumps({"agents": agents, "removed": [], "done": []})))
+
+
+def _change_plan(path: Path, slug: str, key: str, more: list[str]) -> None:
+    with _open(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        plan = json.loads(connection.execute("SELECT plan FROM deletions WHERE project = ?", (slug,)).fetchone()["plan"])
+        plan[key] = list(dict.fromkeys([*plan[key], *more]))
+        connection.execute("UPDATE deletions SET plan = ? WHERE project = ?", (json.dumps(plan), slug))
+
+
+def plan_agents(path: Path, slug: str, agents: list[str]) -> None:
+    _change_plan(path, slug, "agents", agents)
+
+
+def note_removed(path: Path, slug: str, agents: list[str]) -> None:
+    _change_plan(path, slug, "removed", agents)
+
+
+def deletion_step(path: Path, slug: str, step: str) -> None:
+    """This step is done."""
+    _change_plan(path, slug, "done", [step])
+
+
+def fail_deletion(path: Path, slug: str, step: str, error: str) -> None:
+    with _open(path) as connection:
+        connection.execute("UPDATE deletions SET step = ?, error = ? WHERE project = ?", (step, error, slug))
+
+
+def note_files(path: Path, slug: str, files: int) -> None:
+    """The number of files, when it is not known yet."""
+    with _open(path) as connection:
+        connection.execute("UPDATE deletions SET files = coalesce(files, ?) WHERE project = ?", (files, slug))
+
+
+def revoke_project_grants(path: Path, slug: str) -> None:
+    with _open(path) as connection:
+        connection.execute("UPDATE grants SET revoked_at = ? WHERE granted_at IS NOT NULL AND revoked_at IS NULL"
+                           " AND request IN (SELECT id FROM owner_requests WHERE project = ?)", (_now(), slug))
+
+
+def close_project_requests(path: Path, slug: str) -> None:
+    now = _now()
+    with _open(path) as connection:
+        connection.execute(
+            "UPDATE owner_requests SET status = 'done', decision = coalesce(decision, 'replied'), reply = 'Project deleted',"
+            " answered_at = coalesce(answered_at, ?), delivered_at = coalesce(delivered_at, ?), closed_at = ?"
+            " WHERE project = ? AND status != 'done'", (now, now, now, slug))
+
+
+def delete_project_tasks(path: Path, slug: str) -> None:
+    with _open(path) as connection:
+        if _has_tasks(connection):
+            connection.execute("DELETE FROM tasks WHERE project = ?", (slug,))
+
+
+def finish_deletion(path: Path, slug: str) -> dict:
+    """Delete the record of the project and complete the log line, together. The log of tool calls stays."""
+    of_project = "(SELECT id FROM owner_requests WHERE project = ?)"
+    with _open(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if _has_tasks(connection):
+            connection.execute("DELETE FROM tasks WHERE project = ?", (slug,))
+        connection.execute("DELETE FROM work WHERE project = ?", (slug,))
+        for table in ("grants", "proposals", "role_proposals"):
+            connection.execute(f"DELETE FROM {table} WHERE request IN {of_project}", (slug,))
+        for table, column in (("owner_requests", "project"), ("agents", "project"), ("projects", "slug")):
+            connection.execute(f"DELETE FROM {table} WHERE {column} = ?", (slug,))
+        plan = json.loads(connection.execute("SELECT plan FROM deletions WHERE project = ?", (slug,)).fetchone()["plan"])
+        return dict(connection.execute(
+            "UPDATE deletions SET project = NULL, plan = NULL, step = NULL, error = NULL, finished_at = ?, agents = ?"
+            " WHERE project = ? RETURNING name, finished_at, files, agents", (_now(), len(plan["removed"]), slug)).fetchone())
 
 
 def vault(path: Path) -> dict:

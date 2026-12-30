@@ -1074,3 +1074,178 @@ test('the board adds no entry to the sidebar', () => {
 test('colours come from the theme', () => {
   assert.doesNotMatch(source, /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i)
 })
+
+const showArchived = page =>
+  all(page, node => node.type === 'SegmentedControl' && node.props.options.some(option => option.id === 'archived'))[0].props.onChange('archived')
+
+// What the server says about the archived project Alpha before it is deleted.
+const toDelete = changes => ({
+  project: 'alpha', name: 'Alpha', deletion: null,
+  folder: { path: '/p/alpha', there: true, files: 12, size: 2048, links: 1 },
+  record: { requests: 3, tasks: null, grants: 1, reports: 2 },
+  agents: [
+    { agent: 'pm-alpha', action: 'delete', why: null, chats: 1, jobs: 2, channels: ['telegram'], working: false },
+    { agent: 'helper', action: 'keep', why: 'It also works for another project.', chats: 4, jobs: 0, channels: [], working: false }
+  ],
+  stays: { ceo: 'ceo', projects: 1, agents: 3 },
+  ...changes
+})
+
+/** The page with the window for deleting Alpha open. ``replies`` are the server's answers to the deletion, in order. */
+function deleting({ preview = toDelete(), replies = [], ...more } = {}) {
+  const sent = []
+  const page = load({
+    rest: async (path, options) => {
+      if (path.includes('/deletion') || path.includes('/download')) sent.push([path, options?.body])
+      if (options?.method === 'POST' && path.endsWith('/deletion')) {
+        const reply = replies.shift()
+        if (reply instanceof Error) throw reply
+        return reply
+      }
+      return more.answer?.(path) ?? {}
+    },
+    call: more.call
+  })
+  let old = [project({ archived_at: 1, deletion: preview.deletion })]
+  const answer = () => ({ refetch: async () => sent.push(['again']), data: { requests: [], ceo: null, setup: null, ...preview, projects: old } })
+  const draw = () => {
+    globalThis.answer = answer()
+    globalThis.slot = 0
+    return page.shown.get('projects').render()
+  }
+  showArchived(draw())
+  button(draw(), preview.deletion ? 'Try again' : 'Delete project')[0].props.onClick()
+  const type = value => all(draw(), node => node.type === 'Input')[0].props.onChange({ target: { value } })
+  const last = () => all(draw(), node => node.type === 'DialogContent').flatMap(node => all(node, inner => inner.type === 'Button')).at(-1)
+  return { ...page, draw, last, sent, type, gone: () => (old = []) }
+}
+
+test('only an archived project can be deleted, in the list and on its page', () => {
+  const { projects } = load()
+  const rows = { ...toDelete(), projects: [project(), project({ project: 'old', name: 'Old', archived_at: 1 })], files: [] }
+  const draw = () => projects(rows)
+  assert.equal(button(draw(), 'Delete project').length, 0)
+  rowsOf(draw())[0].props.onClick()
+  assert.equal(button(draw(), 'Delete project').length, 0)
+  rows.projects[0].archived_at = 1
+  assert.equal(button(draw(), 'Delete project')[0].props.variant, 'destructive')
+  button(draw(), 'Delete project')[0].props.onClick()
+  assert.equal(all(draw(), node => node.type === 'DialogTitle')[0].props.children, 'Delete Alpha')
+})
+
+test('the window says what goes and what stays before anything is deleted', () => {
+  const { draw, sent } = deleting()
+  const [goes, stays] = all(draw(), node => node.type === 'ul').slice(-2).map(list => JSON.stringify(list))
+  assert.match(goes, /3 requests, 1 grant, 2 reports/)
+  assert.match(goes, /\/p\/alpha, with 12 files \(2 KB\) and 1 link\. What a link points to stays/)
+  assert.match(goes, /Agent pm-alpha, with 1 chat and 2 scheduled jobs.*cut off: telegram.*not working right now/)
+  assert.doesNotMatch(goes, /helper|task/)
+  assert.match(stays, /The CEO \(ceo\).*1 other project.*3 other agents.*Agent helper: It also works for another project/)
+  assert.match(JSON.stringify(draw()), /no trash and no undo/)
+  assert.deepEqual(sent, [])
+  const tasks = deleting({ preview: toDelete({ record: { requests: 0, tasks: 4, grants: 0, reports: 0 } }) })
+  assert.match(JSON.stringify(tasks.draw()), /4 tasks/)
+})
+
+test('the button needs the exact name, and Enter never deletes', () => {
+  const { draw, last, sent, type } = deleting()
+  assert.equal(last().props.children, 'Delete project and 1 agent')
+  for (const wrong of ['', 'alpha', 'Alpha ', 'Alph']) {
+    type(wrong)
+    assert.equal(last().props.disabled, true, wrong)
+  }
+  type('Alpha')
+  assert.equal(last().props.disabled, false)
+  let stopped = false
+  last().props.onKeyDown({ key: 'Enter', preventDefault: () => (stopped = true) })
+  assert.ok(stopped)
+  // No form and no confirm dialog that Enter could send, and nothing that takes the focus to the button.
+  assert.equal(all(draw(), node => ['form', 'ConfirmDialog'].includes(node.type)).length, 0)
+  assert.equal(last().props.autoFocus, undefined)
+  assert.deepEqual(sent, [])
+})
+
+test('the page does what only a page can do, one step after the other, and then says what was deleted', async () => {
+  const stop = { goals: [{ agent: 'pm-alpha', session_id: 's5', goal: 'pause' }], jobs: [{ agent: 'pm-alpha', id: 'j1' }] }
+  const { called, draw, gone, last, sent, type } = deleting({
+    replies: [{ todo: { stop } }, { todo: { agent: 'pm-alpha' } }, { finished: { name: 'Alpha', files: 12, agents: 1 } }]
+  })
+  type('Alpha')
+  last().props.onClick()
+  assert.equal(last().props.children, 'Deleting…')
+  assert.equal(last().props.disabled, true)
+  all(draw(), node => node.type === 'Dialog')[0].props.onOpenChange(false) // it stays open meanwhile
+  assert.equal(all(draw(), node => node.type === 'Dialog').length, 1)
+  await settled()
+  const body = { name: 'Alpha', agents: ['pm-alpha'] }
+  assert.deepEqual(sent.map(([, given]) => given), [body, { ...body, did: 'stop' }, { ...body, did: 'agent:pm-alpha' }])
+  const made = called.filter(([name, what]) => name === 'deleteProfile' || ['command.dispatch', 'cron.manage'].includes(what))
+  assert.deepEqual(made, [
+    ['request', 'command.dispatch', { session_id: 's5', profile: 'pm-alpha', name: 'goal', arg: 'pause' }],
+    ['request', 'cron.manage', { action: 'pause', name: 'j1', profile: 'pm-alpha' }],
+    ['deleteProfile', 'pm-alpha']
+  ])
+  gone()
+  assert.match(JSON.stringify(draw()), /Alpha is deleted, with 12 files and 1 agent\./)
+  assert.equal(last().props.children, 'Close')
+  last().props.onClick()
+  assert.equal(all(draw(), node => node.type === 'Dialog').length, 0)
+})
+
+test('what Hermes refuses goes to the server, and nothing claims success', async () => {
+  const failed = { step: 'agents', error: 'busy', done: ['check'], removed: [] }
+  const { draw, last, sent, type } = deleting({
+    replies: [{ todo: { agent: 'pm-alpha' } }, { failed }],
+    call: name => (name === 'deleteProfile' ? Promise.reject(new Error('busy')) : undefined)
+  })
+  type('Alpha')
+  last().props.onClick()
+  await settled()
+  assert.deepEqual(sent.at(-2)[1], { name: 'Alpha', agents: ['pm-alpha'], did: 'agent:pm-alpha', error: 'busy' })
+  assert.deepEqual(sent.at(-1), ['again'])
+  assert.doesNotMatch(JSON.stringify(draw()), /Alpha is deleted/)
+})
+
+test('an incomplete deletion shows where it stopped and can be tried again', async () => {
+  const deletion = { step: 'folder', error: 'disk error', done: ['check', 'agents'], removed: ['pm-alpha'] }
+  const { draw, last, sent, type } = deleting({ preview: toDelete({ deletion, agents: [] }), replies: [new Error('offline')] })
+  const shown = JSON.stringify(draw())
+  assert.match(shown, /Deletion incomplete.*This step failed: Delete the project folder\. disk error.*Agents deleted.*Agent pm-alpha deleted/)
+  assert.equal(last().props.children, 'Try again: Delete project and 0 agents')
+  type('Alpha')
+  last().props.onClick()
+  await settled()
+  assert.equal(sent.length, 2)
+  assert.match(JSON.stringify(draw()), /offline/)
+  // On the page of the project: marked, and it cannot be opened again.
+  const { projects } = load()
+  const page = () => projects({ projects: [project({ archived_at: 1, deletion })], files: [] })
+  showArchived(page())
+  assert.match(JSON.stringify(rowsOf(page())[0]), /Deletion incomplete/)
+  rowsOf(page())[0].props.onClick()
+  assert.equal(button(page(), 'Reopen').length, 0)
+  assert.equal(button(page(), 'Try again').length, 1)
+})
+
+test('all files come in parts and are saved as one', async () => {
+  const link = { click: () => undefined }
+  const { createObjectURL, revokeObjectURL } = URL
+  let saved
+  globalThis.document = { createElement: () => link }
+  URL.createObjectURL = blob => ((saved = blob), 'blob:1')
+  URL.revokeObjectURL = () => undefined
+  try {
+    const { draw, sent } = deleting({
+      answer: path => (path.endsWith('/download') ? { id: 'x', name: 'alpha.zip', parts: 2 } : { base64: btoa(path.at(-1)) })
+    })
+    button(draw(), 'Download all files')[0].props.onClick()
+    assert.equal(button(draw(), 'Packing the files…')[0].props.disabled, true)
+    await settled()
+    assert.deepEqual(sent.map(([path]) => path), ['', '/x?part=0', '/x?part=1'].map(end => `/projects/alpha/download${end}`))
+    assert.equal(await saved.text(), '01')
+    assert.equal(link.download, 'alpha.zip')
+  } finally {
+    Object.assign(URL, { createObjectURL, revokeObjectURL })
+    delete globalThis.document
+  }
+})
