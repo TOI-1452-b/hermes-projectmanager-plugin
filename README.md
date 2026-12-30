@@ -1,3 +1,106 @@
-# hermes-projectmanager-plugin
+# Pm-ai-hub
 
-Server-specific notes are kept outside this repository.
+Project management for [Hermes Agent](https://github.com/NousResearch/hermes-agent). You tell a CEO agent what you want to achieve. It proposes a project, a Project Manager agent does the work, and you decide what happens in one inbox.
+
+- **You stay in charge.** A project, a plan and a finished result each need your approval.
+- **Every project has its own folder.** A Project Manager reaches only that folder, unless you open another one.
+- **Work goes on by itself.** After you approve a plan, the Project Manager works turn by turn and asks when it needs you.
+
+The plugin is called `pm-hub` in Hermes. It needs Hermes 1.1.1 or newer and has no dependencies of its own.
+
+## Install
+
+Back up your Hermes home first. If you already have another plugin named `pm-hub`, remove it: the two cannot share one Hermes home.
+
+1. Run this where Hermes runs:
+
+   ```bash
+   hermes plugins install TOI-1452-b/hermes-projectmanager-plugin/pm-hub --enable
+   ```
+
+2. Open Hermes in the browser and reload the page.
+3. Go to **Hermes Market → Plugins → Installed** and switch on **Pm-ai-hub**. In the classic layout this is **Capabilities → Plugins**. Each browser needs this once.
+
+The sidebar now shows **CEO Inbox**, **Company Projects** and **Role Hub**.
+
+## Start your first project
+
+1. Open **Company Projects** and click **Create the CEO**.
+2. Click **Connect a vault** and follow the window. It supports 1Password and Bitwarden Secrets Manager. No new project can start before this works.
+3. Click **Talk to the CEO** and say what you want to achieve.
+4. Open **CEO Inbox** and approve the proposal. This creates the project folder, the brief and the Project Manager, which can take a minute.
+5. Approve the plan when it arrives in the inbox. The Project Manager starts to work.
+6. Approve the result when it is handed in. The project is then finished.
+
+Never type a password or token into a chat. The vault window shows where it belongs.
+
+## The pages
+
+| Page | What you do there |
+|---|---|
+| **CEO Inbox** | Approve, deny or answer what the agents ask |
+| **Company Projects** | Search and filter all projects. Open one for its brief, files, requests and access |
+| **Role Hub** | See what each role may do |
+
+## What the agents may do
+
+| | CEO | Project Manager |
+|---|---|---|
+| Job | Turns your goals into projects and tracks them | Does the work of one project |
+| Project folders | Reads all, changes none | Reads and writes its own |
+| More access | Not possible | Asks you, one folder at a time. You can set an end date or revoke it |
+| Shell and code | No | No |
+
+These limits are checked before every tool call, also in subagents. Agents without a Pm-ai-hub role are not touched.
+
+## Good to know
+
+- **Long work needs an open Hermes window after a restart.** Work goes on with the browser closed, but if Hermes itself restarts, it waits until somebody opens Hermes again.
+- **Text files only.** Project Managers write Markdown, HTML, CSV and similar, not PDF, Word or Excel.
+- **The vault belongs to the default agent.** Project Managers cannot use it yet.
+- **Keep approvals switched on in Hermes.** Without them, calls to connected services run without asking you.
+- **A denial is an instruction, not a lock.** The folder limits are enforced, but a "no" to a question relies on the agent following it.
+
+## Update, switch off, remove
+
+**Update** with the button in Hermes' plugin list. You can also use the terminal, but then restart Hermes afterwards:
+
+```bash
+hermes plugins update pm-hub
+```
+
+**Switch off** in the same place where you switched it on. The pages disappear. The default agent can keep its tools until Hermes restarts, and the CEO and Project Managers each have a switch of their own.
+
+**Remove** it with:
+
+```bash
+hermes plugins remove pm-hub
+```
+
+Your data stays in the Hermes home, outside the plugin's own folder: the project files in `workspace/company/projects/`, the requests and settings in `plugin-data/pm-hub/`.
+
+## Development
+
+| Path | What it is |
+|---|---|
+| `pm-hub/registry.py` | The tools the agents can call |
+| `pm-hub/wall.py` | The limits around each role |
+| `pm-hub/roles/`, `pm-hub/skills/` | Role texts, role settings and playbooks |
+| `pm-hub/dashboard/` | The server part: routes, storage, projects, vault |
+| `pm-hub/desktop/plugin.js` | The pages, in plain JavaScript without a build step |
+| `tests/` | The tests |
+| [`docs/`](docs/) | Decisions, limits and what was tested, one file per ticket |
+
+To run all tests, you need Node and the Hermes 1.1.1 source:
+
+```bash
+git clone --depth 1 --branch v1.1.1 https://github.com/NousResearch/hermes-agent.git .hermes-src
+```
+
+```bash
+./test.sh
+```
+
+The script uses the Python inside the Hermes Mac app. Set `HERMES_PYTHON` and `HERMES_SITE` to use another one. It works in temporary folders and never touches `~/.hermes`.
+
+Good places to start reading: [how a tool is added](docs/04-answers.md), [the folder limits](docs/07-answers.md) and [the full test run in a real browser](docs/11-acceptance.md).
