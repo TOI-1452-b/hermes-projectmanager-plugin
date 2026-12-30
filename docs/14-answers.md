@@ -50,6 +50,8 @@ Every step is saved. After a failure or a closed page the next try goes on from 
 - An agent that was not in the list the owner saw stops the deletion.
 - One line stays in the table `deletions`: name, dates, number of files and agents. No page shows it.
 
-## 7. Limit
+## 7. Limits
+
+When a Project Manager is the selected agent, Hermes runs the plugin in that agent's own Python environment. In a trial `yaml` was missing there. The plugin needs it to recognise a renamed agent, so it then refuses to delete and asks to select the default agent.
 
 Hermes ends every request to a plugin after 60 seconds. Packing 200 MB took 5 seconds in a trial, so a folder of about 2 GB can be too large to download in the window. The window then shows an error and nothing is deleted.

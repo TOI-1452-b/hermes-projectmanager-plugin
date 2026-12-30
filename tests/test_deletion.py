@@ -257,6 +257,14 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(picture(own), before)
         self.assertIsNone(store.find_agent(self.path, "pm-alpha"))
 
+    def test_without_yaml_the_pages_work_and_nothing_is_deleted(self):
+        (self.home / "profiles" / "ceo" / "profile.yaml").write_text("previous_names: []\n")
+        with patch.dict("sys.modules", yaml=None):
+            self.assertIsNone(load("deletion").state(None))
+            self.assertIn("Select the default agent", self.refused())
+            with self.assertRaises(deletion.Refused):
+                self.preview()
+
     def test_a_renamed_a_linked_and_a_missing_agent(self):
         own, new = self.home / "profiles" / "pm-alpha", self.home / "profiles" / "helper"
         own.rename(new)

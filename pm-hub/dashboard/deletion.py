@@ -21,8 +21,6 @@ import zipfile
 from pathlib import Path
 from urllib.parse import quote
 
-import yaml
-
 STEPS = ("check", "stop", "grants", "requests", "tasks", "agents", "folder", "record")
 PART = 4 * 1024 * 1024
 _OLD_DOWNLOAD_S = 3600
@@ -124,6 +122,13 @@ def fetch(home: Path, slug: str, ident: str, part: int) -> str:
 
 
 def _yaml(path: Path) -> dict:
+    # Not at the top of the file: Hermes loads this file for each agent, and an agent's own Python environment can be
+    # without yaml. That must not take the other pages down. And without it a renamed agent would not be recognised.
+    try:
+        import yaml
+    except ImportError as error:
+        raise Refused("This cannot be checked while this agent is selected. Select the default agent in Hermes and open "
+                      "this window again.") from error
     try:
         found = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, yaml.YAMLError):
