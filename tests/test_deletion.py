@@ -385,7 +385,20 @@ class GatewayTest(g.Gateway):
     """Two projects made the way the page makes them, one deleted, on a real Hermes."""
 
     setUp = test_setup.SetupTest.setUp
-    post, create, start = (vars(test_setup.SetupTest)[name] for name in ("post", "create", "start"))
+    create, start = (vars(test_setup.SetupTest)[name] for name in ("create", "start"))
+
+    def post(self, path, body=None, status=200):
+        """Like the one of SetupTest, but a refusal is shown with its reason."""
+        token = (HOME / "webapp" / "session-token").read_text().strip()
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}{API}{path}", json.dumps(body or {}).encode(),
+                                         {"X-Hermes-Session-Token": token, "content-type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as reply:
+                got, answer = reply.status, json.load(reply)
+        except urllib.error.HTTPError as error:
+            got, answer = error.code, error.read().decode()
+        self.assertEqual(got, status, f"{path}: {answer}")
+        return answer
 
     def finish(self, setup):
         """Without what does not matter here: the agent's own settings, and the plugin in the agents that stay. Hermes
@@ -451,7 +464,8 @@ class GatewayTest(g.Gateway):
             self.post("/projects/throwaway/deletion", body, status=409)
             self.page.call("command.dispatch", {**chat, "name": "goal", "arg": "pause"})
             self.until(lambda: not self.get(route)[1]["agents"][0]["working"], "The turn never ended")
-        self.page.call("command.dispatch", {**chat, "name": "goal", "arg": "resume"})
+        # An active goal with no turn: setting one starts nothing, resuming one can.
+        self.page.call("command.dispatch", {**chat, "name": "goal", "arg": "go on again"})
 
         real = HOME / "workspace" / "company" / "projects" / "real-work"
         souls = {name: (HOME / "profiles" / name / "SOUL.md").read_bytes() for name in ("ceo", "pm-real-work", "pm-stranger")}
@@ -476,7 +490,7 @@ class GatewayTest(g.Gateway):
                     self.page.call("cron.manage", {"action": "pause", "name": job["id"], "profile": job["agent"]})
             answer = self.post("/projects/throwaway/deletion", {**body, "did": did})
         self.assertEqual((answer["finished"]["files"], answer["finished"]["agents"]), (1, 1), answer)
-        self.assertEqual((seen[0][1], seen[-1]), (1, "pm-throwaway"))
+        self.assertEqual(seen, [(1, 1), "pm-throwaway"])  # one goal, one job, then the agent
 
         names = {row["name"] for row in self.page.call("profiles.list", {})["profiles"]}
         self.assertEqual(names, {"default", "second", "without", "ceo", "pm-real-work", "pm-stranger"})
