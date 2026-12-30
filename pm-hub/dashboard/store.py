@@ -13,7 +13,7 @@ import re
 import sqlite3
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -153,6 +153,41 @@ CREATE TABLE IF NOT EXISTS work (
     restarted_at INTEGER,
     resumed_at INTEGER
 );
+
+-- The steps of a project's work. agent: who does it. request: the request a waiting task is about; it stays after
+-- the answer. with_ceo: the CEO decides about the review, also while it asks the owner. notes and reviews: JSON lists
+-- of what was said in each update and in each review.
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL REFERENCES projects (slug) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo', 'in_progress', 'in_review', 'waiting', 'done')),
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    request INTEGER REFERENCES owner_requests (id) ON DELETE SET NULL,
+    with_ceo INTEGER NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT '[]',
+    reviews TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS project_tasks ON tasks (project);
+
+-- What an agent hears about tasks at the start of its next turn. wake: it has to act, so a page starts that turn.
+-- session_id: the chat for it, or empty for the agent's main chat.
+CREATE TABLE IF NOT EXISTS task_news (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent TEXT NOT NULL,
+    project TEXT NOT NULL REFERENCES projects (slug) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    wake INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    read_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS unread_news ON task_news (agent) WHERE read_at IS NULL;
 """
 
 _PURPOSES = "purpose IN ('project', 'plan', 'result', 'role', 'access', 'paused')"
@@ -249,7 +284,8 @@ def list_projects(path: Path, only: str | None = None) -> list[dict]:
         rows = connection.execute(
             "SELECT slug AS project, p.name, goal, p.status, report, reported_at, archived_at, p.created_at,"
             " a.agent AS project_manager, a.chat_session, a.started_at,"
-            " (SELECT count(*) FROM owner_requests r WHERE r.project = p.slug AND r.status = 'needs_you') AS needs_you"
+            " (SELECT count(*) FROM owner_requests r WHERE r.project = p.slug AND r.status = 'needs_you') AS needs_you,"
+            " (SELECT max(updated_at) FROM tasks t WHERE t.project = p.slug) AS tasks_changed_at"
             " FROM projects p LEFT JOIN agents a ON a.project = p.slug AND a.role = 'project-manager'"
             " WHERE ? IS NULL OR slug = ? ORDER BY p.name", (only, only)
         )
@@ -409,15 +445,17 @@ def add_request(path: Path, agent: str, role: str, project: str | None, session_
                     "SELECT 1 FROM setups JOIN owner_requests r ON r.id = request WHERE r.agent = ? AND r.subject = ?",
                     (agent, subject)).fetchone():
                 raise LookupError("The owner has just approved this and it is being set up.")
-            connection.execute(
+            replaced = connection.execute(
                 "UPDATE owner_requests SET status = 'done', decision = 'replied', reply = 'Replaced by a newer version.',"
                 " answered_at = ?, delivered_at = ?, closed_at = ?"
-                " WHERE agent = ? AND purpose = ? AND subject = ? AND status = 'needs_you'",
-                (*[_now()] * 3, agent, purpose, subject))
+                " WHERE agent = ? AND purpose = ? AND subject = ? AND status = 'needs_you' RETURNING id",
+                (*[_now()] * 3, agent, purpose, subject)).fetchall()
         row = connection.execute(
             "INSERT INTO owner_requests (agent, session_id, kind, subject, body, role, project, priority, purpose,"
             " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
             (*same, role, project, priority, purpose, _now())).fetchone()
+        for old in replaced if purpose else ():
+            connection.execute("UPDATE tasks SET request = ? WHERE request = ? AND status = 'waiting'", (row["id"], old["id"]))
         if purpose == "role":
             connection.execute("INSERT INTO role_proposals (request, role, data) VALUES (?, ?, ?)",
                                (row["id"], proposal["role"], json.dumps(proposal["data"])))
@@ -496,7 +534,105 @@ def answer_request(path: Path, request: int, decision: str, reply: str | None = 
             # The answer starts the agent again, with all its turns.
             connection.execute("UPDATE work SET turns = 0, recoveries = 0, verdict = NULL, reason = NULL, request = NULL,"
                                " noticed_at = NULL, last_activity = ? WHERE agent = ?", (now, row["agent"]))
+            finished = decision == "approved" and row["purpose"] == "result"
+            connection.execute("UPDATE tasks SET status = CASE WHEN with_ceo THEN 'in_review' ELSE ? END, updated_at = ?"
+                               " WHERE request = ? AND status = 'waiting'",
+                               ("done" if finished else "in_progress", now, request))
         return dict(row) if row else None
+
+
+def add_task(path: Path, project: str, title: str, description: str, agent: str, session_id: str) -> tuple[dict, bool]:
+    """Store a task at the end of the project's list. One with the same title that is not done gives that one and
+    False, so a repeated turn makes no copies."""
+    now = _now()
+    with _open(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM tasks WHERE project = ? AND title = ? AND status != 'done'",
+                                 (project, title)).fetchone()
+        if row:
+            return _task(row), False
+        return _task(connection.execute(
+            "INSERT INTO tasks (project, title, description, agent, session_id, position, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, (SELECT coalesce(max(position), 0) + 1 FROM tasks WHERE project = ?), ?, ?)"
+            " RETURNING *", (project, title, description, agent, session_id, project, now, now)).fetchone()), True
+
+
+def change_task(path: Path, project: str | None, task: int, decide: Callable[[dict], dict], asker: str = "") -> dict | None:
+    """Change a task, of this project when one is given. None when there is no such task.
+
+    ``decide`` gets the task and says what changes, or raises to change nothing. No other call can change the task in
+    between. It gives columns, and besides them ``note`` and ``review`` (one more entry for each list) and ``news``
+    (what other agents hear: agent, session_id, text, wake).
+
+    ``waiting`` needs an open request of ``asker``: the one in ``request``, or else its latest. ``LookupError`` when
+    there is none."""
+    now = _now()
+    with _open(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        found = connection.execute("SELECT * FROM tasks WHERE id = ? AND (? IS NULL OR project = ?)",
+                                   (task, project, project)).fetchone()
+        if found is None:
+            return None
+        row = _task(found)
+        changes = decide(row)
+        new = {**row, **{key: changes[key] for key in ("status", "session_id", "with_ceo") if key in changes}}
+        if changes["status"] == "waiting":
+            wanted = changes.get("request")
+            request = connection.execute(
+                "SELECT id FROM owner_requests WHERE agent = ? AND status = 'needs_you' AND purpose IS NOT 'paused'"
+                " AND (? IS NULL OR id = ?) ORDER BY id DESC LIMIT 1", (asker, wanted, wanted)).fetchone()
+            if request is None:
+                raise LookupError("No open request of the agent.")
+            new["request"] = request["id"]
+        for entry, entries in (("note", "notes"), ("review", "reviews")):
+            if changes.get(entry):
+                new[entries] = [*row[entries], {**changes[entry], "at": now}]
+        for agent, session_id, text, wake in changes.get("news", ()):
+            connection.execute("INSERT INTO task_news (agent, project, session_id, text, wake, created_at)"
+                               " VALUES (?, ?, ?, ?, ?, ?)", (agent, row["project"], session_id, text, wake, now))
+        return _task(connection.execute(
+            "UPDATE tasks SET status = ?, session_id = ?, request = ?, with_ceo = ?, notes = ?, reviews = ?,"
+            " updated_at = ? WHERE id = ? RETURNING *",
+            (new["status"], new["session_id"], new["request"], new["with_ceo"], json.dumps(new["notes"]),
+             json.dumps(new["reviews"]), now, task)).fetchone())
+
+
+def _task(row: sqlite3.Row) -> dict:
+    reviews = json.loads(row["reviews"])
+    return {**dict(row), "with_ceo": bool(row["with_ceo"]), "notes": json.loads(row["notes"]), "reviews": reviews,
+            "sent_back": sum(review["decision"] == "send_back" for review in reviews)}
+
+
+def take_news(path: Path, agent: str) -> list[str]:
+    """What the agent has not heard yet, oldest first. It counts as heard from now on."""
+    if not path.exists():
+        return []
+    with _open(path) as connection:
+        rows = connection.execute("UPDATE task_news SET read_at = ? WHERE agent = ? AND read_at IS NULL RETURNING id, text",
+                                  (_now(), agent)).fetchall()
+        return [row["text"] for row in sorted(rows, key=lambda row: row["id"])]
+
+
+def list_wakes(path: Path, older_than_ms: int) -> list[dict]:
+    """The agents that have to act on news and are not at work: their chat, and the first of these news. An agent at
+    work hears it at the start of its next turn anyway."""
+    with _open(path) as connection:
+        rows = connection.execute(
+            "SELECT min(n.id) AS id, n.agent, coalesce(nullif(n.session_id, ''), w.session_id, a.chat_session) AS session_id"
+            " FROM task_news n JOIN projects p ON p.slug = n.project LEFT JOIN agents a ON a.agent = n.agent"
+            " LEFT JOIN work w ON w.agent = n.agent"
+            " WHERE n.read_at IS NULL AND n.wake AND n.created_at <= ? AND p.archived_at IS NULL"
+            " AND NOT coalesce(w.running, 0) GROUP BY n.agent", (_now() - older_than_ms,))
+        return [dict(row) for row in rows if row["session_id"]]
+
+
+def list_tasks(path: Path, project: str | None = None) -> list[dict]:
+    """The tasks of one project, or of every project, in their order, with how the linked request stands."""
+    with _open(path) as connection:
+        rows = connection.execute(
+            "SELECT t.*, r.status AS request_status, r.project AS request_project FROM tasks t LEFT JOIN owner_requests r ON r.id = t.request"
+            " WHERE ? IS NULL OR t.project = ? ORDER BY t.project, t.position, t.id", (project, project))
+        return [_task(row) for row in rows]
 
 
 def list_work(path: Path) -> list[dict]:
@@ -649,6 +785,11 @@ VAULT_MESSAGE = ("Pm-ai-hub: a vault is connected and Hermes' test read passed. 
                  "the owner in one sentence, then continue with what they wanted.")
 
 
+# It starts a turn. The news themselves come with every turn, see ``answers.py``.
+NEWS_MESSAGE = ("Pm-ai-hub: there is news about tasks that you have to act on. It is shown to you with this message. If "
+                "you see none, you already heard it: end your turn.")
+
+
 def deliver_request(path: Path, request: int) -> dict | None:
     """The answer reached the agent."""
     return _change_request(path, request, "delivered_at = ?", (_now(),), "status = 'with_pm' AND delivered_at IS NULL")
@@ -668,7 +809,9 @@ _APPROVED = {
     None: "Continue with exactly what you asked for.",
     "project": "The project now exists, with its folder, its brief and its Project Manager, who sends the owner a plan "
                "next. Do not propose it again and do not create anything for it. Tell the owner in one sentence.",
-    "plan": "Start the work now, exactly as planned. Use report_status after each step, and submit_result at the end.",
+    "plan": "Start the work now, exactly as planned. First create one task for each step with create_task. Set a task to "
+            "in_progress before you work on it and to done when it is finished, with update_task. Use report_status "
+            "after each step, and submit_result at the end.",
     "result": "The project is finished. Thank the owner in one sentence and stop.",
     "role": "The role is saved and shows under Company · Roles. Do not propose it again. Tell the owner in one sentence.",
     "access": "The folder is open to you now, with everything in it. Use its full path. The owner can end this at any "

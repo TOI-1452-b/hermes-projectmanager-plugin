@@ -79,6 +79,7 @@ function load({ requests = [], rest, call } = {}) {
   const shown = new Map()
   const called = []
   const registered = []
+  const saved = globalThis.saved ?? {}
   const data = { requests, projects: [{ project: 'alpha', name: 'Alpha' }] }
   globalThis.invalidated = []
   globalThis.states = {}
@@ -94,6 +95,7 @@ function load({ requests = [], rest, call } = {}) {
     rest: async (path, options) => (path === '/roles' ? { agents: [], plugin: VERSION, ...(await answer(path, options)) } : answer(path, options)),
     onEvent: (type, listener) => (listeners[type] = listener),
     setInterval: () => () => undefined,
+    storage: { get: (key, fallback) => saved[key] ?? fallback, set: (key, value) => (saved[key] = value) },
     register,
     registerMany: items => items.forEach(register)
   })
@@ -379,6 +381,8 @@ const project = changes => ({
   project_manager: 'pm-alpha', chat_session: 's5', start: null, needs_you: 2, ...changes
 })
 
+const segments = (page, id) =>
+  all(page, node => node.type === 'SegmentedControl' && node.props.options.some(option => option.id === id))[0]?.props
 const rowsOf = page => all(page, node => node.type === 'tr' && node.props.onClick)
 const names = page => all(page, node => 'data-row' in (node.props ?? {})).map(node => node.props.children)
 const search = (page, text) => all(page, node => node.type === 'SearchField')[0].props.onChange(text)
@@ -405,7 +409,7 @@ const fifty = Array.from({ length: 50 }, (_, i) =>
 test('with 50 projects the search narrows the rows and the filter shows its counts', () => {
   const { projects } = load()
   const draw = () => projects({ projects: fifty })
-  const filter = () => all(draw(), node => node.type === 'SegmentedControl')[0].props
+  const filter = () => segments(draw(), 'archived')
   assert.equal(rowsOf(draw()).length, 45)
   assert.deepEqual(filter().options.map(option => option.label),
     ['All (45)', 'Working (41)', 'Waiting for you (3)', 'Done (4)', 'Archived (5)'])
@@ -931,6 +935,140 @@ test('a project shows how its work stands, and paused work can be continued', as
   button(draw(), 'Continue the work')[0].props.onClick()
   await settled()
   assert.ok(called.some(([, method]) => method === 'command.dispatch'))
+})
+
+// --- tasks ---
+
+const DAY = 24 * 60 * 60 * 1000
+const task = (id, changes = {}) => ({
+  id, project: 'alpha', title: `Task ${id}`, description: `About ${id}`, status: 'todo', agent: 'pm-alpha', session_id: 's5',
+  request: null, request_status: null, request_project: null, with_ceo: false, notes: [], reviews: [], sent_back: 0, updated_at: Date.now(), ...changes
+})
+const cards = page => all(page, node => node.type === 'RowButton' && node.props.className === 'pm-hub-card')
+const columns = page =>
+  Object.fromEntries(all(page, node => node.props?.className === 'pm-hub-column').map(column =>
+    [column.props['aria-label'], cards(column).map(card => card.props.children[0].props.children)]))
+const picker = page => all(page, node => node.type === 'Select')[0].props
+
+test('Kanban shows one project, the picker switches it, and both choices survive a reload', async t => {
+  globalThis.saved = {}
+  t.after(() => delete globalThis.saved)
+  const asked = []
+  const rest = async path => (asked.push(path), { requests: [], projects: [] })
+  const listed = [
+    project({ needs_you: 0, reported_at: 5 }),
+    project({ project: 'beta', name: 'Beta', needs_you: 1 }),
+    project({ project: 'gone', name: 'Aaa', archived_at: 9, needs_you: 3 })
+  ]
+  let { projects } = load({ rest })
+  const draw = () => projects({ projects: listed, tasks: [task(1)], files: [] })
+  assert.equal(all(draw(), node => node.type === 'Select').length, 0)
+  segments(draw(), 'kanban').onChange('kanban')
+  assert.equal(segments(draw(), 'archived'), undefined) // the columns show the status
+  assert.equal(rowsOf(draw()).length, 0)
+  assert.equal(picker(draw()).value, 'beta') // it waits for the owner
+  assert.deepEqual(all(draw(), node => node.type === 'SelectItem').map(item => [item.props.children, item.props.hint]),
+    [['Alpha', 'Working'], ['Beta', 'Working'], ['Aaa', 'Archived']])
+  listed[1].needs_you = 0
+  assert.equal(picker(draw()).value, 'beta') // no jump while somebody looks at it
+  picker(draw()).onValueChange('alpha')
+  globalThis.queries = []
+  draw()
+  const query = globalThis.queries.find(({ queryKey }) => queryKey.at(-1) === 'tasks')
+  await query.queryFn()
+  assert.ok(asked.includes('/projects/alpha/tasks'))
+  assert.deepEqual(query.queryKey.slice(0, 2), ['pm-hub', 'projects']) // the events refresh it with the projects
+
+  ;({ projects } = load({ rest }))
+  assert.equal(picker(draw()).value, 'alpha')
+  button(draw(), 'Open project')[0].props.onClick()
+  assert.match(JSON.stringify(draw()), /All projects.*Alpha/)
+  button(draw(), 'All projects')[0].props.onClick()
+  assert.equal(picker(draw()).value, 'alpha')
+  listed.shift() // a project that is gone does not break the board
+  assert.equal(picker(draw()).value, 'beta')
+})
+
+test('the board tab shows the tasks in their columns, and the search narrows them', () => {
+  const tasks = [
+    task(1), task(2, { status: 'in_progress', title: 'Write /opt/data/x/plan.md' }), task(3, { status: 'waiting' }),
+    task(4, { status: 'done', updated_at: Date.now() - DAY }), task(5, { status: 'done' }),
+    task(6, { status: 'done', updated_at: Date.now() - 15 * DAY }), task(7, { status: 'in_review', with_ceo: true, sent_back: 2 })
+  ]
+  const { projects } = load()
+  const draw = (shown = tasks) => projects({ projects: [project()], files: [], tasks: shown })
+  rowsOf(draw())[0].props.onClick()
+  choose(draw(), 'board')
+  assert.equal(all(draw(), node => node.type === 'Select').length, 0)
+  assert.deepEqual(columns(draw()), {
+    'To do': ['Task 1'], 'In progress': ['Write plan.md'], 'In review': ['Task 7'], 'Waiting for you': ['Task 3'], Done: ['Task 5', 'Task 4']
+  })
+  assert.deepEqual(all(draw(), node => node.type === 'h2').map(node => node.props.children[1].props.children), [1, 1, 1, 1, 3])
+  assert.match(JSON.stringify(cards(draw())[2]), /Task 7.*Waiting for CEO.*Sent back 2×/)
+  assert.doesNotMatch(JSON.stringify(cards(draw())[0]), /Sent back|CEO/)
+  assert.match(JSON.stringify(cards(draw())[0]), /Task 1.*pm-alpha · 5m ago/)
+  search(draw(), 'WRITE')
+  assert.deepEqual(Object.values(columns(draw())).flat(), ['Write plan.md'])
+  search(draw(), 'nothing')
+  assert.match(JSON.stringify(draw()), /No task matches your search/)
+  search(draw(), '')
+  assert.match(JSON.stringify(draw([])), /No tasks yet\..*Tasks appear once the plan is approved\./)
+  button(draw(), 'Show older (1)')[0].props.onClick()
+  assert.equal(button(draw(), 'Hide older').length > 0, true)
+  assert.deepEqual(columns(draw()).Done, ['Task 5', 'Task 4', 'Task 6'])
+})
+
+test('a card opens its details, its chat and its request in the inbox', async () => {
+  const waits = task(3, {
+    status: 'waiting', request: 2, request_status: 'needs_you', request_project: 'alpha', sent_back: 1,
+    reviews: [{ by: 'pm-alpha', decision: 'send_back', comment: 'Add the price.', at: 0 }],
+    notes: [{ status: 'waiting', note: 'Need the price from /opt/x/price.md', at: 0 }]
+  })
+  const requests = [row(1), row(2), row(3, { project: 'beta' })]
+  const { called, inbox, projects } = load({ requests })
+  const draw = shown => projects({ projects: [project()], files: [], tasks: [shown] })
+  rowsOf(draw(waits))[0].props.onClick()
+  choose(draw(waits), 'board')
+  cards(draw(waits))[0].props.onClick()
+  const [detail] = all(draw(waits), node => node.type === 'Dialog')
+  assert.match(JSON.stringify(detail), /Task 3.*Waiting for you.*About 3.*Need the price from price\.md.*Sent back by pm-alpha.*Add the price\./)
+  assert.doesNotMatch(JSON.stringify(detail), /\/opt/)
+  button(detail, 'Open the chat')[0].props.onClick()
+  await settled()
+  assert.deepEqual(called.at(-1), ['openSession', 's5', { profile: 'pm-alpha' }])
+  assert.equal(button(draw(task(3)), 'Open the request').length, 0)
+
+  button(detail, 'Open the request')[0].props.onClick()
+  assert.deepEqual(called.at(-1), ['navigate', '/ceo-inbox'])
+  const lines = all(inbox(), node => node.type === 'li')
+  assert.deepEqual(lines.map(line => [/Subject \d/.exec(JSON.stringify(line))[0], line.props['aria-current']]),
+    [['Subject 2', true], ['Subject 1', undefined]])
+  globalThis.effect() // the page is mounted: the next visit starts as usual
+  globalThis.states = {}
+  assert.equal(all(inbox(), node => node.type === 'li').length, 3)
+})
+
+test('an agent that has to act on a review is started once, and again after a failure', async () => {
+  const wakes = [{ id: 1, agent: 'ceo', session_id: 's1', message: 'News', submission_id: 'pm-hub-news-1' }]
+  let broken = true
+  const { called, listeners } = load({
+    rest: async () => ({ requests: [], projects: [], wakes }),
+    call: (_, method) => (method === 'prompt.submit' && broken ? Promise.reject(new Error('offline')) : {})
+  })
+  await settled()
+  broken = false
+  await listeners['plugin.pm-hub.requests.changed']({})
+  await settled()
+  await listeners['plugin.pm-hub.requests.changed']({})
+  await settled()
+  const sent = called.filter(([, method]) => method === 'prompt.submit')
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1][2], { session_id: 's1', profile: 'ceo', text: 'News', submission_id: 'pm-hub-news-1' })
+})
+
+test('the board adds no entry to the sidebar', () => {
+  const { shown } = load()
+  assert.equal([...shown.keys()].some(id => /board|kanban|task/.test(id)), false)
 })
 
 test('colours come from the theme', () => {

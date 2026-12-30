@@ -34,6 +34,8 @@ _LATE_MS = 30_000
 # Creating an agent takes about a minute, and the page gives up on each of its two slow steps after three.
 # A setup older than this was interrupted.
 _SETUP_LATE_MS = 400_000
+# An agent at work hears news by itself within seconds, when its next turn starts.
+_WAKE_MS = 15_000
 
 
 class Answer(BaseModel):
@@ -165,6 +167,11 @@ class Backend:
                     store.ask_to_continue(path, job["project"], f"PM {found['state']}, continue?", found["why"])
             return states, restarts
 
+        def wakes(path: Path) -> list[dict]:
+            """The agents a page has to start, because they must act on a review."""
+            return [{**row, "message": store.NEWS_MESSAGE, "submission_id": f"pm-hub-news-{row['id']}-{store.STARTED}"}
+                    for row in store.list_wakes(path, _WAKE_MS)]
+
         @router.get("/requests")
         def requests() -> dict:
             path = database()
@@ -173,7 +180,7 @@ class Backend:
             setups = {row["request"]: setup_state(row) for row in store.list_setups(path)}
             return {"requests": [{**_for_page(row, jobs), "setup": setups.get(row["id"])}
                                  for row in store.list_requests(path)],
-                    "projects": store.list_projects(path), "restarts": restarts}
+                    "projects": store.list_projects(path), "restarts": restarts, "wakes": wakes(path)}
 
         @router.post("/requests/{request}/answer")
         def answer(request: int, body: Answer) -> dict:
@@ -211,6 +218,11 @@ class Backend:
             return {"folder": str(projects.folder(home(), slug)), "brief": projects.read_brief(home(), slug),
                     "grants": store.list_grants(database(), manager) if manager else [],
                     **projects.list_files(home(), slug)}
+
+        @router.get("/projects/{slug}/tasks")
+        def tasks(slug: str) -> dict:
+            find_project(slug)
+            return {"tasks": store.list_tasks(database(), slug)}
 
         @router.get("/projects/{slug}/file")
         def file(slug: str, path: str) -> dict:

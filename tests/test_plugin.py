@@ -199,9 +199,9 @@ class LayerTest(unittest.TestCase):
         may = {
             None: set(),
             CEO: {"list_projects", "get_project", "list_roles", "ask_owner", "propose_project", "update_brief",
-                  "propose_role", "update_role", "start_vault_setup"},
+                  "propose_role", "update_role", "start_vault_setup", "list_tasks", "review_task"},
             MANAGER: {"list_projects", "get_project", "ask_owner", "submit_plan", "report_status",
-                      "submit_result", "request_access"},
+                      "submit_result", "request_access", "create_task", "update_task", "list_tasks", "review_task"},
         }
         role = {"description": "D", "folder": "project", "access": "read", "tools": [], "access_method": "M",
                 "rules": ["R"], "text": "T"}
@@ -212,11 +212,14 @@ class LayerTest(unittest.TestCase):
             "get_project": {"project": "alpha"}, "ask_owner": QUESTION, "submit_plan": {"plan": "1."},
             "propose_project": {"name": "New", "goal": "G", "brief": "B"}, "report_status": {"summary": "Fine."},
             "update_brief": {"project": "alpha", "brief": "B"}, "submit_result": {"summary": "Done."},
+            "create_task": {"title": "New", "description": "D"}, "update_task": {"task": 1, "status": "done"},
+            "review_task": {"task": 1, "decision": "approve", "comment": "C"},
         }
         registry.projects.create_folder(Path(self.home), "alpha", "Old")
         self.be(MANAGER, "alpha")
         self.call("submit_plan", {"plan": "0."})
         store.answer_request(self.path, 1, "approved")  # a result needs an approved plan
+        store.add_task(self.path, "alpha", "First", "D", self.agent, "s1")
         self.be(CEO)
         self.call("propose_role", {"name": "Reviewer", **role})
         store.answer_request(self.path, 2, "approved")
@@ -227,6 +230,8 @@ class LayerTest(unittest.TestCase):
             else:
                 self.be(role, "alpha" if role == MANAGER else None)
             for entry in registry.TOOLS:
+                if entry.name == "review_task" and role is not None:
+                    continue  # it needs another agent: see ReviewTest
                 arguments = examples.get(entry.name, {})
                 with self.subTest(role=role, tool=entry.name):
                     refused = "error" in self.call(entry.name, arguments)
@@ -280,6 +285,32 @@ class LayerTest(unittest.TestCase):
         self.assertEqual(self.call("get_project", {"project": "beta"})["project"]["name"], "Beta")
         self.assertIn("There is no project", self.call("get_project", {"project": "missing"})["error"])
         self.assertIn("Say which project", self.call("get_project")["error"])
+
+    def test_a_manager_never_reaches_a_task_of_another_project(self):
+        mine, _ = store.add_task(self.path, "alpha", "Mine", "D", self.agent, "s1")
+        other, _ = store.add_task(self.path, "beta", "Secret", "D", "pm-beta", "s2")
+        self.be(MANAGER, "alpha")
+        self.assertEqual([t["title"] for t in self.call("list_tasks")["tasks"]], ["Mine"])
+        self.assertEqual([t["title"] for t in self.call("list_tasks", {"project": "alpha"})["tasks"]], ["Mine"])
+        self.assertEqual(set(self.call("list_tasks", {"project": "beta"})), {"error"})
+        # One that exists and one that does not get the same answer.
+        refused = [self.call("update_task", {"task": number, "status": "done", "note": "N"})["error"]
+                   for number in (other["id"], 99)]
+        self.assertEqual(refused[0].replace(str(other["id"]), "99"), refused[1])
+        self.assertNotIn("Secret", refused[0])
+        self.assertEqual({k: v for k, v in store.list_tasks(self.path, "beta")[0].items() if k in other},
+                         other)
+        self.assertIn("There is no task", self.call("review_task", {
+            "task": other["id"], "decision": "approve", "comment": "C"})["error"])
+        self.assertEqual(self.call("update_task", {"task": mine["id"], "status": "done"}), {"task": mine["id"], "status": "done"})
+        # The CEO reads all of them and changes none.
+        self.be(CEO)
+        self.assertEqual([t["title"] for t in self.call("list_tasks")["tasks"]], ["Mine", "Secret"])
+        self.assertEqual([t["title"] for t in self.call("list_tasks", {"project": "beta"})["tasks"]], ["Secret"])
+        self.assertIn("error", self.call("list_tasks", {"project": "missing"}))
+        for name, arguments in (("update_task", {"task": other["id"], "status": "done"}),
+                                ("create_task", {"title": "T", "description": "D"})):
+            self.assertIn("only for the Project Manager", self.call(name, arguments)["error"])
 
     def test_an_agent_cannot_name_itself_or_its_role(self):
         self.be(MANAGER, "alpha")
@@ -369,7 +400,7 @@ class RequestTest(unittest.TestCase):
                 "session_id": session, "user_message": message, "conversation_history": [], "is_first_turn": False})
             host.fire_hook(turn.end, {
                 "session_id": session, "completed": True, "failed": False, "interrupted": False, **(end or {})})
-        return added[0]
+        return next((answer for answer in added if answer), None)
 
     def row(self, number=1):
         return next(r for r in store.list_requests(self.path) if r["id"] == number)
@@ -483,6 +514,81 @@ class RequestTest(unittest.TestCase):
         self.assertEqual(self.project()["status"], "finished")
         self.assertIn("already finished", self.tool("submit_result", summary="More")["error"])
 
+    # --- tasks ---
+
+    def begin_work(self):
+        self.tool("submit_plan", plan="1. Write")
+        return store.answer_message(store.answer_request(self.path, 1, "approved"))
+
+    def tasks(self):
+        return {t["title"]: t for t in store.list_tasks(self.path, "alpha")}
+
+    def test_tasks_begin_with_the_approved_plan(self):
+        wanted = {"title": "Write", "description": "The draft."}
+        self.assertIn("submit_plan first", self.tool("create_task", **wanted)["error"])
+        self.assertIn("create_task", self.begin_work())
+        self.assertEqual(self.tool("list_tasks"), {"tasks": []})
+        self.assertEqual(self.tool("create_task", **wanted), {"task": 1, "status": "todo"})
+        self.assertEqual(self.events.emitted, [("projects.changed", {"project": "alpha"})])
+        self.assertEqual(self.tool("create_task", **wanted)["task"], 1)  # a repeated turn makes no copy
+        self.assertEqual(self.events.emitted, [])
+        self.tool("create_task", title="Check", description="Read it again.")
+        self.assertEqual([t["title"] for t in self.tool("list_tasks")["tasks"]], ["Write", "Check"])
+        for wrong in ({"title": " "}, {"description": ""}, {"title": "x" * 121}, {"description": "x" * 1001}):
+            with self.subTest(wrong):
+                self.assertIn("error", self.tool("create_task", **{**wanted, **wrong}))
+        self.tool("update_task", session="s2", task=1, status="in_progress", note="Started")
+        self.tool("update_task", session="", task=1, status="done", note="Saved")
+        row = self.tasks()["Write"]
+        self.assertEqual([(n["status"], n["note"]) for n in row["notes"]], [("in_progress", "Started"), ("done", "Saved")])
+        self.assertEqual((row["status"], row["session_id"], row["agent"]), ("done", "s2", self.agent))
+        self.assertEqual(self.tool("create_task", **wanted)["task"], 3)  # the first one is done
+        self.assertEqual(self.project()["tasks_changed_at"], max(t["updated_at"] for t in store.list_tasks(self.path)))
+        store.archive_project(self.path, "alpha", True)
+        self.assertIn("archived", self.tool("update_task", task=3, status="done")["error"])
+        self.assertEqual(len(self.tool("list_tasks")["tasks"]), 3)
+
+    def test_a_waiting_task_is_linked_to_its_request_until_the_answer(self):
+        self.begin_work()
+        for title in ("Send", "Print"):
+            self.tool("create_task", title=title, description="D")
+        self.assertIn("Send the request first", self.tool("update_task", task=1, status="waiting")["error"])
+        self.assertEqual(self.tasks()["Send"]["status"], "todo")
+        first, second = self.ask()["request"], self.ask(subject="Which paper?", kind="information")["request"]
+        self.assertEqual(self.tool("update_task", task=2, status="waiting")["request"], second)
+        self.assertEqual(self.tool("update_task", task=1, status="waiting", request=first)["request"], first)
+        self.assertIn("error", self.tool("update_task", task=1, status="waiting", request=1))  # it has its answer
+        self.assertEqual([t["waits_for_request"] for t in self.tool("list_tasks")["tasks"]], [first, second])
+        self.assertEqual(self.tasks()["Send"]["request_status"], "needs_you")
+        store.answer_request(self.path, first, "denied")
+        self.assertEqual([(t["status"], t["request"], t["request_status"]) for t in self.tasks().values()],
+                         [("in_progress", first, "with_pm"), ("waiting", second, "needs_you")])
+        self.turn("Recycled paper")  # a reply in the chat counts too
+        self.assertEqual(self.tasks()["Print"]["status"], "in_progress")
+
+    def test_a_waiting_task_follows_a_newer_result_and_ends_with_it(self):
+        self.begin_work()
+        self.tool("create_task", title="Hand in", description="D")
+        self.tool("submit_result", summary="Done")
+        self.tool("update_task", task=1, status="waiting")
+        newer = self.tool("submit_result", summary="Done, with a list")["request"]
+        self.assertEqual((self.tasks()["Hand in"]["status"], self.tasks()["Hand in"]["request"]), ("waiting", newer))
+        store.answer_request(self.path, newer, "approved")
+        self.assertEqual(self.tasks()["Hand in"]["status"], "done")
+
+    def test_deleting_the_requests_or_the_project_leaves_no_broken_task(self):
+        self.begin_work()
+        self.tool("create_task", title="Send", description="D")
+        self.ask()
+        self.tool("update_task", task=1, status="waiting")
+        with store._open(self.path) as connection:
+            connection.execute("DELETE FROM work")
+            connection.execute("DELETE FROM owner_requests")
+        self.assertIsNone(self.tasks()["Send"]["request"])
+        with store._open(self.path) as connection:
+            connection.execute("DELETE FROM tasks WHERE project = 'alpha'")
+        self.assertEqual(self.tasks(), {})
+
     def test_a_denied_plan_brings_the_comment_back_and_changes_nothing(self):
         self.tool("submit_plan", plan="1. Write")
         message = store.answer_message(store.answer_request(self.path, 1, "denied", "Shorter, please"))
@@ -539,6 +645,143 @@ class RequestTest(unittest.TestCase):
             store.finish_setup(self.path, setup["id"])
         self.assertEqual([p["project"] for p in store.list_projects(self.path)], ["alpha"])
         self.assertEqual((self.row()["status"], len(store.list_setups(self.path))), ("needs_you", 1))
+
+
+class ReviewTest(unittest.TestCase):
+    """The work of another agent: its Project Manager reviews it, and the CEO decides when they do not agree."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.path = store.database(self.home)
+        for slug in ("alpha", "beta"):
+            store.add_project(self.path, slug, slug.title())
+        store.set_agent(self.path, "boss", CEO)
+        store.set_agent(self.path, "pm", MANAGER, "alpha")
+        store.set_agent(self.path, "dev", "developer", "alpha")
+        store.set_agent(self.path, "dev-2", "developer", "alpha")
+        store.set_agent_chat(self.path, "boss", "s-boss", True)
+        store.set_agent_chat(self.path, "pm", "s-pm", True)
+        # Hiring comes later: here the role and the task are given directly.
+        data = {"name": "Developer", "description": "D", "folder": "project", "access": "read-write", "access_method": "M",
+                "rules": ["R"], "text": "T", "tools": ["ask_owner", "list_tasks", "update_task"]}
+        with store._open(self.path) as connection:
+            connection.execute("INSERT INTO roles (role, data, changed_at) VALUES ('developer', ?, 1)", (json.dumps(data),))
+        store.add_task(self.path, "alpha", "Build", "D", "dev", "s-dev")
+
+    def as_(self, agent, name, **arguments):
+        services = FakeServices(profile_home=self.home, profile=agent, session_id=f"s-{agent}")
+        with TestHost(hub.plugin, services=services) as host:
+            result = host.call_tool(name, arguments)
+        return {"error": result.message} if isinstance(result, ToolError) else result
+
+    def task(self):
+        return store.list_tasks(self.path)[0]
+
+    def hears(self, agent):
+        with TestHost(hub.plugin, services=FakeServices(profile_home=self.home, profile=agent, session_id="x")) as host:
+            added = host.fire_hook(turn.before_start, {
+                "session_id": "x", "user_message": "Hi", "conversation_history": [], "is_first_turn": False})
+        return next((a["context"] for a in added if a), "")
+
+    def wakes(self):
+        return [(w["agent"], w["session_id"]) for w in store.list_wakes(self.path, 0)]
+
+    def review(self, agent, decision, comment="Because."):
+        return self.as_(agent, "review_task", task=1, decision=decision, comment=comment)
+
+    def hand_in(self):
+        return self.as_("dev", "update_task", task=1, status="in_review", note="Ready")
+
+    def test_an_agent_cannot_finish_its_own_task_when_there_is_a_reviewer(self):
+        self.as_("dev", "update_task", task=1, status="in_progress")
+        self.assertIn("in_review", self.as_("dev", "update_task", task=1, status="done")["error"])
+        self.assertIn("only for", self.review("dev", "approve")["error"])
+        self.assertEqual(self.hand_in()["status"], "in_review")
+        for status in ("in_progress", "done"):  # it cannot take it out of the review
+            self.assertIn("error", self.as_("dev", "update_task", task=1, status=status))
+        self.assertIn("review_task", self.as_("pm", "update_task", task=1, status="done")["error"])
+        self.assertIn("error", self.as_("dev-2", "update_task", task=1, status="in_progress"))
+        self.assertEqual(self.task()["status"], "in_review")
+        self.assertEqual(self.wakes(), [("pm", "s-pm")])
+        self.assertIn('"Build" of dev is ready for your review', self.hears("pm"))
+        self.assertEqual((self.hears("pm"), self.wakes()), ("", []))
+
+    def test_an_approval_ends_the_task_and_only_informs_the_ceo(self):
+        self.hand_in()
+        self.hears("pm")
+        self.assertEqual(self.review("pm", "approve", "Good.")["status"], "done")
+        self.assertEqual((store.list_requests(self.path), self.wakes()), ([], []))
+        self.assertIn("only information", self.hears("boss"))
+        self.assertEqual([(r["by"], r["decision"], r["comment"]) for r in self.task()["reviews"]], [("pm", "approve", "Good.")])
+        self.assertIn("not in review", self.review("pm", "send_back")["error"])
+        self.assertIn("error", self.as_("dev", "update_task", task=1, status="in_progress"))
+
+    def test_the_third_time_it_goes_to_the_ceo(self):
+        for times in (1, 2):
+            self.hand_in()
+            self.assertEqual(self.review("pm", "send_back", f"Fix {times}"),
+                             {"task": 1, "status": "in_progress", "sent_back": times})
+            self.assertIn(("dev", "s-dev"), self.wakes())
+            self.assertIn(f"Fix {times}", self.hears("dev"))
+        self.hand_in()
+        self.hears("pm")
+        self.assertIn("waits for the CEO", self.review("pm", "send_back", "Still wrong")["next"])
+        self.assertEqual([self.task()[k] for k in ("status", "with_ceo", "sent_back")], ["in_review", True, 2])
+        self.assertEqual((self.hears("dev"), self.wakes()), ("", [("boss", "s-boss")]))
+        self.assertIn("Still wrong", self.hears("boss"))
+        self.assertTrue(self.as_("boss", "list_tasks")["tasks"][0]["waits_for_ceo"])
+        self.assertIn("waits for the CEO", self.review("pm", "approve")["error"])
+        self.assertEqual(self.review("boss", "send_back", "Do it like this")["status"], "in_progress")
+        self.assertIn("Do it like this", self.hears("dev"))
+        self.assertIn("The CEO sent", self.hears("pm"))
+        self.assertFalse(self.task()["with_ceo"])
+
+    def test_the_ceo_asks_the_owner_and_then_decides(self):
+        self.hand_in()
+        self.assertIn("does not wait for you", self.review("boss", "approve")["error"])
+        self.assertIn("error", self.as_("boss", "ask_owner", **QUESTION, task=1))
+        self.assertEqual(store.list_requests(self.path), [])
+        self.review("pm", "ask_ceo", "Is this in scope?")
+        self.assertIn("error", self.as_("pm", "ask_owner", **QUESTION, task=1))
+        self.assertIn("error", self.review("boss", "ask_ceo"))
+        request = self.as_("boss", "ask_owner", **QUESTION, task=1)["request"]
+        self.assertEqual([self.task()[k] for k in ("status", "request", "request_status", "request_project")],
+                         ["waiting", request, "needs_you", None])
+        self.assertIn("waits for the owner", self.review("boss", "approve")["error"])
+        store.answer_request(self.path, request, "approved")
+        self.assertEqual((self.task()["status"], self.task()["with_ceo"]), ("in_review", True))
+        self.assertEqual(self.review("boss", "approve")["status"], "done")
+        self.assertIn("The CEO approved", self.hears("pm"))
+
+    def test_nobody_reviews_the_own_work(self):
+        store.add_task(self.path, "alpha", "Plan", "D", "pm", "s-pm")
+        self.assertIn("Nobody reviews", self.as_("pm", "update_task", task=2, status="in_review")["error"])
+        self.assertIn("Nobody reviews", self.as_("pm", "review_task", task=2, decision="approve", comment="C")["error"])
+        self.assertEqual(self.as_("pm", "update_task", task=2, status="done")["status"], "done")
+        # Without a Project Manager there is no reviewer.
+        store.remove_agent(self.path, "pm")
+        self.assertEqual(self.as_("dev", "update_task", task=1, status="done")["status"], "done")
+
+    def test_the_agent_can_wait_for_the_owner_itself(self):
+        self.as_("dev", "ask_owner", **QUESTION)
+        self.as_("dev", "update_task", task=1, status="waiting")
+        store.answer_request(self.path, 1, "approved")
+        self.assertEqual(self.task()["status"], "in_progress")
+
+    def test_news_do_not_answer_a_request_and_an_archived_project_wakes_nobody(self):
+        self.as_("pm", "ask_owner", **QUESTION)
+        self.hand_in()
+        with TestHost(hub.plugin, services=FakeServices(
+                profile_home=self.home, profile="pm", session=FakeSession("s-pm", turn_client=ClientInfo(name="desktop")))) as host:
+            host.fire_hook(turn.before_start, {"session_id": "s-pm", "user_message": store.NEWS_MESSAGE,
+                                               "conversation_history": [], "is_first_turn": False})
+        self.assertEqual(store.list_requests(self.path)[0]["status"], "needs_you")
+        self.review("pm", "ask_ceo")
+        store.archive_project(self.path, "alpha", True)
+        self.assertEqual(self.wakes(), [])
+        self.assertIn("archived", self.review("boss", "approve")["error"])
 
 
 class WorkStateTest(unittest.TestCase):

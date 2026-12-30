@@ -4,18 +4,22 @@ description: Pm-ai-hub, project management for Hermes agents. A CEO sets up proj
 requires_hermes: ">=1.1.1"
 provides_tools:
   - ask_owner
+  - create_task
   - get_project
   - list_projects
   - list_roles
+  - list_tasks
   - propose_project
   - propose_role
   - report_status
   - request_access
+  - review_task
   - start_vault_setup
   - submit_plan
   - submit_result
   - update_brief
   - update_role
+  - update_task
 provides_hooks:
   - on_session_end
   - on_tool_start

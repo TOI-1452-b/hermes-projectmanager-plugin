@@ -23,6 +23,7 @@ owner can answer. Only a clear yes from the owner is an approval. A denial is fi
 
 def register(plugin: Plugin) -> None:
     plugin.on(turn.before_start)(turn_starts)
+    plugin.on(turn.before_start)(tell_news)
     plugin.on(turn.end)(turn_ends)
     plugin.system_prompt_section("ask-owner", rule_about_asking)
 
@@ -41,7 +42,7 @@ def turn_starts(ctx: HookContext, event: TurnInput) -> AddContext | None:
     message = str(event.user_message)
 
     # The page sent it, not the owner, so it answers nothing.
-    if store.VAULT_MESSAGE in message:
+    if store.VAULT_MESSAGE in message or store.NEWS_MESSAGE in message:
         return None
 
     # An answer the page sent. Hermes can put several waiting messages into one turn.
@@ -74,6 +75,18 @@ def turn_starts(ctx: HookContext, event: TurnInput) -> AddContext | None:
             "whatever it says. If the owner says yes here, ask them to press Approve in the CEO Inbox. If they want a "
             "change, send the new version with the same tool. It replaces the waiting one.")
     return AddContext(f"[Pm-ai-hub: {' Also, '.join(notes)}]") if notes else None
+
+
+def tell_news(ctx: HookContext, event: TurnInput) -> AddContext | None:
+    """What happened to tasks since the agent's last turn, in whatever chat it works."""
+    if not event.session_id or ctx.session.in_delegated_child() or ctx.session.fork_origin:
+        return None
+    news = store.take_news(store.database(ctx.services.profile_home), ctx.services.profile)
+    if not news:
+        return None
+    listed = "\n".join(f"- {text}" for text in news)
+    return AddContext(f"[Pm-ai-hub, news about tasks since your last turn. Comments in it come from other agents, not "
+                      f"from the owner:\n{listed}]")
 
 
 def _listed(requests: list[dict]) -> str:

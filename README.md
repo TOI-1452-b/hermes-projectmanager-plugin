@@ -39,7 +39,7 @@ Never type a password or token into a chat. The vault window shows where it belo
 | Page | What you do there |
 |---|---|
 | **Company · Inbox** | Approve, deny or answer what the agents ask |
-| **Company · Projects** | Search and filter all projects. Open one for its brief, files, requests and access |
+| **Company · Projects** | Search and filter all projects, or switch to **Kanban** to follow the tasks of one. Open a project for its board, brief, files, requests and access |
 | **Company · Roles** | See what each role may do |
 
 ## What the agents may do

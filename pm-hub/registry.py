@@ -27,6 +27,9 @@ SUBJECT_LIMIT = 160
 NAME_LIMIT = 60
 REPORT_LIMIT = 500
 ROLE_TEXT_LIMIT = 4000
+TASK_TITLE_LIMIT = 120
+TASK_TEXT_LIMIT = 1000
+SEND_BACK_LIMIT = 2
 NO_VAULT = ("No vault is connected, so there can be no new project yet. Ask the owner whether they use 1Password or "
             "Bitwarden, then call start_vault_setup.")
 ACCESS_IN_WORDS = {"read": "Read", "read-write": "Read and write"}
@@ -184,6 +187,166 @@ def submit_result(caller: Caller, summary: str) -> dict:
     return _send_to_owner(caller, "approval", "normal", f"Result of {found['name']}", summary.strip(), "result")
 
 
+def create_task(caller: Caller, title: str, description: str) -> dict:
+    """Add one task to your project's board, where the owner follows your work. Create one task for each step of the
+    approved plan before you start, in the order of the work. A task that is still open with the same title is not
+    created again.
+
+    title: what gets done, in a few words, at most 120 characters.
+    description: one to three sentences: what belongs to it and when it is finished."""
+    title, description = " ".join(title.split()), description.strip()
+    if not title or not description:
+        raise Refused("Give a title and a description.")
+    if len(title) > TASK_TITLE_LIMIT or len(description) > TASK_TEXT_LIMIT:
+        raise Refused(f"The title can have at most {TASK_TITLE_LIMIT} characters and the description at most "
+                      f"{TASK_TEXT_LIMIT}.")
+    if (status := _find_project(caller, caller.scope)["status"]) != "working":
+        raise Refused("The project is already finished." if status == "finished" else
+                      "The owner has not approved a plan yet. Send your plan with submit_plan first.")
+    row, added = store.add_task(caller.database, caller.scope, title, description, caller.agent, _chat(caller))
+    if added:
+        caller.announce("projects.changed", {"project": caller.scope})
+    return {"task": row["id"], "status": row["status"]}
+
+
+def update_task(caller: Caller, task: int, status: Literal["todo", "in_progress", "in_review", "waiting", "done"],
+                note: str = "", request: int | None = None) -> dict:
+    """Move a task that you do yourself on the board. Set it to "in_progress" before you work on it. When it is
+    finished, a Project Manager sets its own task to "done", and every other agent sets it to "in_review": then the
+    Project Manager reviews it. Set it to "waiting" when an open request to the owner blocks it: send the request
+    first, for example with ask_owner. After the owner's answer the task goes back to "in_progress" by itself.
+
+    task: the number from create_task or list_tasks.
+    note: one or two sentences: what was done, or what is missing.
+    request: only with "waiting", and only when several of your requests are open: the number of the one it needs."""
+    note = note.strip()
+    if len(note) > TASK_TEXT_LIMIT:
+        raise Refused(f"The note can have at most {TASK_TEXT_LIMIT} characters.")
+    manager = _find_project(caller, caller.scope)["project_manager"]
+
+    def decide(row: dict) -> dict:
+        if row["agent"] != caller.agent:
+            raise Refused(f"{row['agent']} does this task, so you cannot move it. " + (
+                "When it is in review, decide with review_task." if caller.agent == manager else "Work on your own tasks."))
+        if manager and caller.agent != manager:  # somebody else reviews it
+            if status == "done":
+                raise Refused("You cannot set your own task to done. Set it to in_review. The Project Manager reviews it.")
+            if row["status"] in ("in_review", "done") or row["with_ceo"]:
+                raise Refused("This task is done." if row["status"] == "done" else
+                              "This task is being reviewed. You hear about it when it comes back to you.")
+        elif status == "in_review":
+            raise Refused("Nobody reviews their own work. Set your own task to done when it is finished. The owner "
+                          "checks it with the final result.")
+        news = [(manager, "", f'Task {task} "{row["title"]}" of {row["agent"]} is ready for your review. Check the work '
+                 "against the description, then decide with review_task.", True)] if status == "in_review" else []
+        return {"status": status, "request": request, "news": news, "note": note and {"status": status, "note": note},
+                **({"session_id": _chat(caller)} if _chat(caller) else {})}
+
+    row = _change_task(caller, task, decide)
+    return {"task": row["id"], "status": row["status"],
+            **({"request": row["request"]} if status == "waiting" else {})}
+
+
+def _change_task(caller: Caller, task: int, decide: Callable[[dict], dict]) -> dict:
+    try:
+        row = store.change_task(caller.database, caller.scope, task, decide, asker=caller.agent)
+    except LookupError as error:
+        raise Refused("A task waits for the owner only while a request of yours is open in the CEO Inbox. Send the "
+                      "request first, then set the task to waiting.") from error
+    if row is None:
+        raise Refused(f"There is no task {task}{' in your project' if caller.scope else ''}. Call list_tasks to see the "
+                      "numbers.")
+    caller.announce("projects.changed", {"project": row["project"]})
+    return row
+
+
+def review_task(caller: Caller, task: int, decision: Literal["approve", "send_back", "ask_ceo"], comment: str) -> dict:
+    """Decide about a task of another agent that is in review. Look at the work first.
+
+    The Project Manager reviews the tasks of its project. After a task was sent back twice, the next "send_back" goes
+    to the CEO instead of the agent. The CEO decides only about tasks that wait for the CEO.
+
+    decision: "approve" sets the task to done. "send_back" returns it to the agent with your comment. "ask_ceo" is for
+    the Project Manager when it is unsure: the CEO decides.
+    comment: why, and for "send_back" exactly what has to change. For "approve" one sentence."""
+    comment = comment.strip()
+    if not comment or len(comment) > TASK_TEXT_LIMIT:
+        raise Refused(f"Give a comment of at most {TASK_TEXT_LIMIT} characters.")
+    ceo = next((row["agent"] for row in store.list_agents(caller.database) if row["role"] == CEO), None)
+    listed = {row["project"]: row for row in store.list_projects(caller.database)}
+
+    def decide(row: dict) -> dict:
+        by_ceo, about = caller.role == CEO, f'Task {task} "{row["title"]}" of the project {row["project"]}'
+        manager = listed[row["project"]]["project_manager"]
+        if listed[row["project"]]["archived_at"] is not None:
+            raise Refused("This project is archived, so it can only be read. The owner can reopen it.")
+        if row["agent"] == caller.agent:
+            raise Refused("Nobody reviews their own work. The owner checks yours with the final result.")
+        if by_ceo and not row["with_ceo"]:
+            raise Refused("This task does not wait for you. The Project Manager reviews it.")
+        if not by_ceo and row["with_ceo"]:
+            raise Refused("This task waits for the CEO. You hear about it when the CEO has decided.")
+        if row["status"] != "in_review":
+            raise Refused("This task waits for the owner's answer." if row["status"] == "waiting" else
+                          "This task is not in review.")
+        final = decision
+        if by_ceo and decision == "ask_ceo":
+            raise Refused("You are the CEO. Approve the task or send it back. Ask the owner with ask_owner, and give the "
+                          "task there, only for what you may not decide alone.")
+        if not by_ceo and decision == "send_back" and row["sent_back"] >= SEND_BACK_LIMIT:
+            final = "ask_ceo"
+        if final == "ask_ceo" and ceo is None:
+            raise Refused("There is no CEO to ask. Ask the owner with ask_owner.")
+        news = []
+        if final == "approve":
+            if by_ceo:
+                news.append((manager, "", f"The CEO approved {about}. Comment: {comment}", False))
+            elif ceo:
+                news.append((ceo, "", f"{about} is done. {caller.agent} approved the work of {row['agent']}. This is only "
+                             "information.", False))
+        elif final == "send_back":
+            news.append((row["agent"], row["session_id"], f"{about} came back to you from the review. Comment: {comment} "
+                         "Work on it again, then set it to in_review.", True))
+            if by_ceo:
+                news.append((manager, "", f"The CEO sent {about} back to {row['agent']}. Comment: "
+                             f"{comment}", False))
+        else:
+            news.append((ceo, "", f"{about} needs your decision. {row['agent']} did it, and it was sent back "
+                         f"{row['sent_back']} times. {caller.agent} says: {comment} Read the work in the project folder "
+                         "and the task with list_tasks, then decide with review_task. Only for what you may not decide "
+                         "alone, call ask_owner and give the task.", True))
+        return {"status": {"approve": "done", "send_back": "in_progress"}.get(final, "in_review"),
+                "with_ceo": final == "ask_ceo", "review": {"by": caller.agent, "decision": final, "comment": comment},
+                "news": [entry for entry in news if entry[0]]}
+
+    row = _change_task(caller, task, decide)
+    done = {"task": row["id"], "status": row["status"], "sent_back": row["sent_back"]}
+    if row["with_ceo"]:
+        done["next"] = "The task now waits for the CEO. Go on with other work. You hear about it when the CEO has decided."
+    return done
+
+
+def list_tasks(caller: Caller, project: str | None = None) -> dict:
+    """List the tasks of a project in their order, with their status, last note and reviews. Everybody but the CEO sees
+    only its own project and can leave `project` out. The CEO gives the short name from list_projects, or leaves it out to see
+    the tasks of every project."""
+    wanted = project or caller.scope
+    if wanted is not None:
+        _find_project(caller, wanted)
+    return {"tasks": [
+        {**{name: row[name] for name in ("id", "project", "title", "description", "status", "agent")},
+         "note": row["notes"][-1]["note"] if row["notes"] else None,
+         "reviews": [{name: review[name] for name in ("by", "decision", "comment")} for review in row["reviews"]],
+         "sent_back": row["sent_back"], "waits_for_ceo": row["with_ceo"] and row["status"] == "in_review",
+         "waits_for_request": row["request"] if row["status"] == "waiting" else None}
+        for row in store.list_tasks(caller.database, wanted)]}
+
+
+def _chat(caller: Caller) -> str:
+    """The chat the owner can open. That of a subagent is gone when its work is done."""
+    return "" if caller.subagent else caller.session_id
+
+
 def list_roles(caller: Caller) -> dict:
     """List the Pm-ai-hub roles, what each one may read, write and call, and the agents that have it."""
     agents, custom = store.list_agents(caller.database), store.list_roles(caller.database)
@@ -265,7 +428,7 @@ def _propose_role(caller: Caller, key: str, verb: str, name: str, description: s
 
 
 def ask_owner(caller: Caller, kind: Literal["approval", "information"], subject: str, body: str,
-              priority: Literal["urgent", "high", "normal"] = "normal") -> dict:
+              priority: Literal["urgent", "high", "normal"] = "normal", task: int | None = None) -> dict:
     """Ask the owner of the company and wait for the answer. Call this before you do anything you may not
     decide alone, and when you need something only the owner knows. It puts one line in the owner's CEO
     Inbox. The answer comes later, as a message in this chat.
@@ -273,10 +436,20 @@ def ask_owner(caller: Caller, kind: Literal["approval", "information"], subject:
     kind: "approval" when the owner has to say yes or no, "information" when you need an answer in words.
     subject: one sentence that says what you need. The owner sees only this line in the list.
     body: what you want to do or know, why, and what happens after a yes or a no.
-    priority: "urgent" only when work stands still or damage is near, "high" when it blocks you soon."""
+    priority: "urgent" only when work stands still or damage is near, "high" when it blocks you soon.
+    task: only for the CEO: the number of a task that waits for your decision, when you need the owner for it. It
+    shows as waiting for the owner until the answer."""
     if len(" ".join(subject.split())) > SUBJECT_LIMIT:
         raise Refused(f"The subject is one line of at most {SUBJECT_LIMIT} characters. Move the details to the body.")
-    return _send_to_owner(caller, kind, priority, subject, body)
+    if task is None:
+        return _send_to_owner(caller, kind, priority, subject, body)
+    found = next((row for row in store.list_tasks(caller.database) if row["id"] == task), None)
+    if caller.role != CEO or not found or not found["with_ceo"] or found["status"] != "in_review":
+        raise Refused("Give a task only when you are the CEO and it waits for your decision. A Project Manager sends the "
+                      "request first and then sets its task to waiting with update_task.")
+    sent = _send_to_owner(caller, kind, priority, subject, body)
+    _change_task(caller, task, lambda row: {"status": "waiting", "request": sent["request"]})
+    return sent
 
 
 def request_access(caller: Caller, path: str, mode: Literal["read", "read-write"], reason: str) -> dict:
@@ -363,6 +536,10 @@ TOOLS = (
     Entry(submit_plan, "Send the plan for your project to the owner", roles=frozenset({PROJECT_MANAGER}),
           needs_owner=True, changes=True),
     Entry(report_status, "Report where your project stands", roles=frozenset({PROJECT_MANAGER}), changes=True),
+    Entry(create_task, "Add a task to your project's board", roles=frozenset({PROJECT_MANAGER}), changes=True),
+    Entry(update_task, "Move a task you do on the board", roles=frozenset({PROJECT_MANAGER}), changes=True, grantable=True),
+    Entry(review_task, "Decide about a task that is in review", roles=frozenset({CEO, PROJECT_MANAGER}), changes=True),
+    Entry(list_tasks, "List the tasks of a project", roles=frozenset({CEO, PROJECT_MANAGER}), grantable=True),
     Entry(submit_result, "Hand in the finished work of your project", roles=frozenset({PROJECT_MANAGER}),
           needs_owner=True, changes=True),
     Entry(ask_owner, "Ask the owner for an approval or an answer, before doing what you may not decide alone",

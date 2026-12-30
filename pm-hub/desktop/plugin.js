@@ -184,6 +184,24 @@ async function recover({ agent, message, session_id, submission_id }) {
   }
 }
 
+/** Start the turn of an agent that has to act on a review. The news come with the turn, whoever starts it. */
+async function wake({ agent, message, session_id, submission_id }) {
+  if (recovered.has(submission_id)) {
+    return
+  }
+
+  recovered.add(submission_id)
+
+  try {
+    const chat = { session_id, profile: agent }
+
+    await openWork(chat, false)
+    await host.request('prompt.submit', { ...chat, text: message, submission_id })
+  } catch {
+    recovered.delete(submission_id) // The next poll tries again.
+  }
+}
+
 const openChat = request => host.openSession(request.session_id, { profile: request.agent })
 
 // One slot for all messages about a setup, so an old error does not stay beside a later success.
@@ -281,11 +299,13 @@ function RequestActions({ onAsk, onSendAgain, request }) {
   return null
 }
 
-function RequestLine({ onAsk, onPriority, onSendAgain, request }) {
+function RequestLine({ marked, onAsk, onPriority, onSendAgain, request }) {
   const small = [KIND[request.kind], DECISION[request.decision], formatAgo(request.created_at, AGO)].filter(Boolean)
 
   return jsxs('li', {
+    'aria-current': marked === request.id || undefined,
     className: 'flex min-h-10 items-center gap-3 border-b border-(--ui-stroke-secondary) px-2 py-1.5 text-sm',
+    style: marked === request.id ? { background: 'var(--ui-row-hover-background)' } : undefined,
     children: [
       jsx('div', { className: 'w-14 shrink-0', children: jsx(PriorityMenu, { onChange: onPriority, request }) }),
       jsxs(RowButton, {
@@ -361,7 +381,7 @@ function RequestLines({ requests, ...actions }) {
 }
 
 /** The requests, as lines or as another `View`, with everything the owner can do on them. */
-function RequestList({ refresh, requests, rest, View = RequestLines }) {
+function RequestList({ marked, refresh, requests, rest, View = RequestLines }) {
   const [asked, setAsked] = useState(null)
   const [comment, setComment] = useState('')
   const [lastDay, setLastDay] = useState('')
@@ -443,6 +463,7 @@ function RequestList({ refresh, requests, rest, View = RequestLines }) {
   return jsxs(Fragment, {
     children: [
       jsx(View, {
+        marked,
         onAsk: ask,
         onPriority: (row, priority) =>
           attempt(() => post(rest, `/requests/${row.id}/priority`, { priority })).then(refresh),
@@ -502,16 +523,31 @@ function RequestList({ refresh, requests, rest, View = RequestLines }) {
   })
 }
 
+// The request the inbox opens at, when a task on the board leads to it. Used once.
+let requestToShow = null
+
+function openRequest(task) {
+  requestToShow = { id: task.request, project: projectKey({ project: task.request_project }), status: task.request_status }
+  host.navigate(INBOX_PATH)
+}
+
 function InboxPage({ load, refresh, rest }) {
-  const [status, setStatus] = useState('needs_you')
-  const [project, setProject] = useState(ALL)
+  const [wanted] = useState(requestToShow)
+  const [status, setStatus] = useState(wanted?.status || 'needs_you')
+  const [project, setProject] = useState(wanted?.project || ALL)
   const { data, isError } = useQuery({ queryKey: REQUESTS, queryFn: load, refetchInterval: INBOX_POLL_MS })
+
+  useEffect(() => {
+    requestToShow = null
+  }, [])
 
   let body
 
   if (data) {
     const inProject = data.requests.filter(request => project === ALL || projectKey(request) === project)
-    const shown = inProject.filter(request => request.status === status)
+    const shown = inProject
+      .filter(request => request.status === status)
+      .sort((a, b) => (b.id === wanted?.id) - (a.id === wanted?.id))
 
     body = jsxs(Fragment, {
       children: [
@@ -525,7 +561,7 @@ function InboxPage({ load, refresh, rest }) {
           status
         }),
         // Always there, so that a dialog stays open when the last line leaves the list.
-        jsx(RequestList, { refresh, requests: shown, rest }),
+        jsx(RequestList, { marked: wanted?.id, refresh, requests: shown, rest }),
         shown.length ? null : jsx(EmptyState, { title: EMPTY[status] })
       ]
     })
@@ -1143,7 +1179,7 @@ const PROJECT_COLUMNS = [
 ]
 
 /** What the list shows. No time of the last change is saved, so it is the latest one the page knows of: a report,
- *  a request and its answer, the archiving or the start. */
+ *  a request and its answer, a task, the archiving or the start. */
 function projectRows(projects, requests) {
   const times = {}
 
@@ -1155,12 +1191,12 @@ function projectRows(projects, requests) {
     .map(row => ({
       ...row,
       shortReport: withoutPaths(row.report || ''),
-      updated_at: Math.max(times[row.project] || 0, row.created_at || 0, row.reported_at || 0, row.archived_at || 0)
+      updated_at: Math.max(times[row.project] || 0, row.created_at || 0, row.reported_at || 0, row.archived_at || 0, row.tasks_changed_at || 0)
     }))
     .sort((a, b) => (b.needs_you > 0) - (a.needs_you > 0) || b.updated_at - a.updated_at)
 }
 
-function ProjectList({ filter, hasCeo, kept, onFilter, onOpen, projects, requests }) {
+function ProjectList({ beside, filter, hasCeo, kept, onFilter, onOpen, projects, requests }) {
   const rows = projectRows(projects, requests)
   const first = hasCeo
     ? 'Tell the CEO what you want to achieve.'
@@ -1180,14 +1216,19 @@ function ProjectList({ filter, hasCeo, kept, onFilter, onOpen, projects, request
     onOpen: row => onOpen(row.project),
     rows: rows.filter(PROJECT_FILTER[filter].has),
     words: row => [row.name, row.project_manager || '', row.shortReport, statusOf(row)],
-    children: jsx('div', {
-      className: 'max-w-full overflow-x-auto',
-      children: jsx(SegmentedControl, {
-        onChange: onFilter,
-        options: Object.entries(PROJECT_FILTER).map(([id, { has, label }]) => ({ id, label: `${label} (${rows.filter(has).length})` })),
-        sizing: 'content',
-        value: filter
-      })
+    children: jsxs(Fragment, {
+      children: [
+        beside,
+        jsx('div', {
+          className: 'max-w-full overflow-x-auto',
+          children: jsx(SegmentedControl, {
+            onChange: onFilter,
+            options: Object.entries(PROJECT_FILTER).map(([id, { has, label }]) => ({ id, label: `${label} (${rows.filter(has).length})` })),
+            sizing: 'content',
+            value: filter
+          })
+        })
+      ]
     })
   })
 }
@@ -1316,6 +1357,298 @@ function Brief({ text }) {
   })
 }
 
+// --- the board --------------------------------------------------------------------------------------
+
+const TASK_STATUS = { todo: 'To do', in_progress: 'In progress', in_review: 'In review', waiting: 'Waiting for you', done: 'Done' }
+const TASK_BADGE = { todo: 'muted', in_progress: 'default', in_review: 'default', waiting: 'warn', done: 'outline' }
+const REVIEW = { approve: 'Approved', send_back: 'Sent back', ask_ceo: 'Handed to the CEO' }
+const OLD_MS = 14 * 24 * 60 * 60 * 1000
+
+const BOARD_CSS = `
+.pm-hub-board { display: grid; grid-template-columns: repeat(5, minmax(11rem, 1fr)); grid-template-rows: minmax(0, 1fr); gap: 0.75rem; min-height: 14rem; }
+.pm-hub-column { display: flex; flex-direction: column; min-height: 0; border-radius: 6px; background: var(--ui-bg-tertiary); }
+.pm-hub-cards { flex: 1; min-height: 0; overflow-y: auto; padding: 0 0.5rem 0.5rem; }
+.pm-hub-card { display: block; width: 100%; margin-bottom: 0.5rem; padding: 0.5rem 0.625rem; text-align: left; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; background: var(--ui-bg-editor); }
+.pm-hub-card:hover { background: var(--ui-row-hover-background); }
+.pm-hub-card:focus-visible { outline: 1px solid var(--ui-accent); outline-offset: -1px; }
+`
+
+/** What a card says about its reviews, or nothing. */
+function ReviewMarks({ task }) {
+  const ceo = task.with_ceo && task.status === 'in_review'
+
+  return ceo || task.sent_back
+    ? jsxs('span', {
+        className: 'flex flex-wrap gap-1',
+        children: [
+          ceo ? jsx(Badge, { variant: 'warn', children: 'Waiting for CEO' }) : null,
+          task.sent_back ? jsx(Badge, { variant: 'muted', children: `Sent back ${task.sent_back}×` }) : null
+        ]
+      })
+    : null
+}
+
+/** What was said about a task over time: one line with who or what and when, and the words below. */
+function Said({ entries, none }) {
+  return entries.length
+    ? jsx('ul', {
+        className: 'flex flex-col gap-2 text-sm',
+        children: entries.map(({ at, head, text }, index) =>
+          jsxs(
+            'li',
+            {
+              children: [
+                jsx('p', { className: 'text-xs text-(--ui-text-tertiary)', children: `${head} · ${exactTime(at)}` }),
+                jsx('p', { className: 'whitespace-pre-wrap wrap-anywhere', children: withoutPaths(text) })
+              ]
+            },
+            index
+          )
+        )
+      })
+    : quiet(none)
+}
+
+/** One task in full, with the ways to its chat and to the request it is about. */
+function TaskDetail({ onClose, task }) {
+  const part = (title, children) => jsx(Section, { title, children })
+
+  return jsx(Dialog, {
+    onOpenChange: open => open || onClose(),
+    open: true,
+    children: jsxs(DialogContent, {
+      className: 'max-w-2xl',
+      children: [
+        jsx(DialogHeader, { children: jsx(DialogTitle, { className: 'wrap-anywhere', children: withoutPaths(task.title) }) }),
+        jsxs('div', {
+          className: 'flex flex-wrap items-center gap-3 text-xs text-(--ui-text-tertiary)',
+          children: [
+            jsx(Badge, { variant: TASK_BADGE[task.status], children: TASK_STATUS[task.status] }),
+            task.agent,
+            jsx('span', { title: exactTime(task.updated_at), children: `changed ${formatAgo(task.updated_at, AGO)}` }),
+            jsx(ReviewMarks, { task })
+          ]
+        }),
+        jsxs('div', {
+          className: 'flex max-h-[60vh] flex-col gap-4 overflow-auto',
+          children: [
+            part(
+              'Description',
+              jsx('p', { className: 'whitespace-pre-wrap wrap-anywhere text-sm', children: withoutPaths(task.description) })
+            ),
+            part(
+              'Notes',
+              jsx(Said, {
+                entries: task.notes.map(({ at, note, status }) => ({ at, head: TASK_STATUS[status], text: note })),
+                none: 'No notes yet.'
+              })
+            ),
+            task.reviews.length
+              ? part(
+                  'Reviews',
+                  jsx(Said, {
+                    entries: task.reviews.map(({ at, by, comment, decision }) => ({ at, head: `${REVIEW[decision]} by ${by}`, text: comment }))
+                  })
+                )
+              : null
+          ]
+        }),
+        jsxs('div', {
+          className: 'flex flex-wrap justify-end gap-3',
+          children: [
+            task.session_id
+              ? jsx(Button, {
+                  onClick: () => attempt(() => openChat(task)),
+                  size: 'sm',
+                  variant: 'secondary',
+                  children: 'Open the chat'
+                })
+              : null,
+            task.request
+              ? jsx(Button, { onClick: () => openRequest(task), size: 'sm', children: 'Open the request' })
+              : null
+          ]
+        })
+      ]
+    })
+  })
+}
+
+function BoardColumn({ onOpen, status, tasks }) {
+  const [older, setOlder] = useState(false)
+  // The latest result first. The other columns keep the order of the plan.
+  const all = status === 'done' ? [...tasks].sort((a, b) => b.updated_at - a.updated_at) : tasks
+  const recent = status === 'done' ? all.filter(task => Date.now() - task.updated_at <= OLD_MS) : all
+  const shown = older ? all : recent
+  const hidden = all.length - recent.length
+
+  return jsxs('section', {
+    'aria-label': TASK_STATUS[status],
+    className: 'pm-hub-column',
+    children: [
+      jsxs('h2', {
+        className: 'flex shrink-0 items-center gap-2 px-3 py-2 text-xs font-semibold',
+        children: [TASK_STATUS[status], jsx('span', { className: 'text-(--ui-text-tertiary)', children: all.length })]
+      }),
+      jsxs('div', {
+        className: 'pm-hub-cards',
+        children: [
+          ...shown.map(task =>
+            jsxs(
+              RowButton,
+              {
+                className: 'pm-hub-card',
+                onClick: () => onOpen(task.id),
+                children: [
+                  jsx('span', { className: 'block wrap-anywhere text-sm font-medium', children: withoutPaths(task.title) }),
+                  jsx('span', {
+                    className: 'block truncate text-xs text-(--ui-text-tertiary)',
+                    title: exactTime(task.updated_at),
+                    children: `${task.agent} · ${formatAgo(task.updated_at, AGO)}`
+                  }),
+                  jsx(ReviewMarks, { task })
+                ]
+              },
+              task.id
+            )
+          ),
+          hidden
+            ? jsx(Button, {
+                onClick: () => setOlder(!older),
+                size: 'xs',
+                variant: 'secondary',
+                children: older ? 'Hide older' : `Show older (${hidden})`
+              })
+            : null
+        ]
+      })
+    ]
+  })
+}
+
+function BoardColumns({ project, rest, search }) {
+  const [open, setOpen] = useState(null)
+  const { data, isError } = useQuery({
+    // Below the key of the projects, so everything that refreshes them refreshes the board too.
+    queryKey: [...PROJECTS, project.project, 'tasks'],
+    queryFn: () => rest(`/projects/${project.project}/tasks`),
+    refetchInterval: INBOX_POLL_MS
+  })
+
+  if (!data) {
+    return isError ? jsx(EmptyState, { title: 'Could not load the tasks', description: LOAD_HELP }) : jsx(Loader, {})
+  }
+
+  const wanted = search.trim().toLowerCase()
+  const shown = data.tasks.filter(task => withoutPaths(task.title).toLowerCase().includes(wanted))
+  const task = data.tasks.find(row => row.id === open)
+  let body
+
+  if (!data.tasks.length) {
+    body = jsx(EmptyState, { title: 'No tasks yet.', description: 'Tasks appear once the plan is approved.' })
+  } else if (!shown.length) {
+    body = jsx(EmptyState, { title: 'No task matches your search' })
+  } else {
+    body = jsx('div', {
+      className: 'pm-hub-board flex-1 overflow-x-auto',
+      children: Object.keys(TASK_STATUS).map(status =>
+        jsx(BoardColumn, { onOpen: setOpen, status, tasks: shown.filter(row => row.status === status) }, status)
+      )
+    })
+  }
+
+  return jsxs(Fragment, {
+    children: [
+      jsx('style', { children: BOARD_CSS }),
+      isError ? jsx(OutOfDate, {}) : null,
+      body,
+      // Outside the columns, so that it stays open while its card moves.
+      task ? jsx(TaskDetail, { onClose: () => setOpen(null), task }) : null
+    ]
+  })
+}
+
+/** The tasks of one project, below a search bar. `beside` goes next to the search bar, `corner` to the other side. */
+function Board({ beside = null, corner = null, project, rest }) {
+  const [search, setSearch] = useState('')
+  const input = useRef(null)
+
+  useSlash(input)
+
+  return jsxs('div', {
+    className: 'flex min-h-0 flex-1 flex-col gap-3',
+    children: [
+      jsxs('div', {
+        className: 'flex shrink-0 flex-wrap items-center gap-3',
+        children: [
+          jsx(SearchField, {
+            'aria-label': 'Search tasks',
+            containerClassName: 'w-full max-w-sm',
+            escapeClears: true,
+            inputRef: input,
+            onChange: setSearch,
+            placeholder: 'Search tasks ( / )',
+            value: search,
+            variant: 'box'
+          }),
+          beside,
+          jsx('span', { className: 'flex-1' }),
+          corner
+        ]
+      }),
+      jsx(BoardColumns, { project, rest, search }, project.project)
+    ]
+  })
+}
+
+function ViewSwitch({ onChange, value }) {
+  return jsx(SegmentedControl, {
+    onChange,
+    options: [
+      { id: 'list', label: 'List' },
+      { id: 'kanban', label: 'Kanban' }
+    ],
+    value
+  })
+}
+
+/** The board of one project inside Company Projects, with the picker that switches the project. `rows` come in the
+ *  order of the list: projects that wait for the owner first, then the one updated last. */
+function ProjectBoards({ beside, onOpen, rest, rows, storage }) {
+  const first = rows.find(row => !row.archived_at) || rows[0]
+  // Kept from the first look on, so the board does not jump when another project changes.
+  const [picked, setPicked] = useState(storage.get('board', null) ?? first.project)
+  const project = rows.find(row => row.project === picked) || first
+  const choices = [...rows].sort((a, b) => Boolean(a.archived_at) - Boolean(b.archived_at) || compare(a.name, b.name))
+
+  const pick = slug => {
+    storage.set('board', slug)
+    setPicked(slug)
+  }
+
+  return jsx(Board, {
+    beside,
+    corner: jsxs('div', {
+      className: 'flex items-center gap-3',
+      children: [
+        jsxs(Select, {
+          onValueChange: pick,
+          value: project.project,
+          children: [
+            jsx(SelectTrigger, { 'aria-label': 'Project', className: 'w-52', children: jsx(SelectValue, {}) }),
+            jsx(SelectContent, {
+              children: choices.map(row => jsx(SelectItem, { hint: statusOf(row), value: row.project, children: row.name }, row.project))
+            })
+          ]
+        }),
+        jsx(Button, { onClick: () => onOpen(project.project), size: 'sm', variant: 'secondary', children: 'Open project' })
+      ]
+    }),
+    project,
+    rest
+  })
+}
+
 const MODE = { read: 'Read', 'read-write': 'Read and write' }
 
 /** The folders the owner opened for the Project Manager, besides its own. */
@@ -1347,7 +1680,7 @@ function Grants({ grants, onRevoke }) {
   })
 }
 
-const PROJECT_TABS = { overview: 'Overview', requests: 'Requests', files: 'Files', brief: 'Brief' }
+const PROJECT_TABS = { overview: 'Overview', board: 'Board', requests: 'Requests', files: 'Files', brief: 'Brief' }
 
 /** How the work on the approved plan stands, and the button that continues it. */
 function Work({ onContinue, project }) {
@@ -1427,6 +1760,7 @@ function ProjectPage({ inbox, onArchive, onBack, onContinue, onRevoke, onStart, 
           })
         ]
       }),
+    board: () => jsx(Board, { project, rest }),
     requests: () => inbox,
     files: () =>
       data
@@ -1532,12 +1866,13 @@ function VaultBar({ onOpen, vault }) {
   })
 }
 
-function ProjectsPage({ load, refresh, rest }) {
+function ProjectsPage({ load, refresh, rest, storage }) {
   const [vaultOpen, setVaultOpen] = useState(vaultWindow)
   const [open, setOpen] = useState(null)
   // Kept here, so that they are still there after a look at one project.
   const [filter, setFilter] = useState('all')
   const view = useState(NO_VIEW)
+  const [layout, setLayout] = useState(storage.get('layout', 'list'))
   const [busy, setBusy] = useState(false)
   const { data, isError } = useQuery({
     queryKey: PROJECTS,
@@ -1602,6 +1937,15 @@ function ProjectsPage({ load, refresh, rest }) {
       rest
     })
   } else if (data) {
+    const requests = inbox.data?.requests || []
+    const beside = jsx(ViewSwitch, {
+      onChange: next => {
+        storage.set('layout', next)
+        setLayout(next)
+      },
+      value: layout
+    })
+
     body = jsxs(Fragment, {
       children: [
         jsxs('div', {
@@ -1613,15 +1957,18 @@ function ProjectsPage({ load, refresh, rest }) {
           ]
         }),
         data.vault ? jsx(VaultBar, { onOpen: openVault, vault: data.vault }) : null,
-        jsx(ProjectList, {
-          filter,
-          hasCeo: Boolean(data.ceo),
-          kept: view,
-          onFilter: setFilter,
-          onOpen: setOpen,
-          projects: data.projects,
-          requests: inbox.data?.requests || []
-        })
+        layout === 'kanban' && data.projects.length
+          ? jsx(ProjectBoards, { beside, onOpen: setOpen, rest, rows: projectRows(data.projects, requests), storage })
+          : jsx(ProjectList, {
+              beside,
+              filter,
+              hasCeo: Boolean(data.ceo),
+              kept: view,
+              onFilter: setFilter,
+              onOpen: setOpen,
+              projects: data.projects,
+              requests
+            })
       ]
     })
   } else if (isError) {
@@ -1886,6 +2233,7 @@ export default {
 
       // Right after an update the server part can still be the old one, which sends none.
       data.restarts?.forEach(work => void recover(work))
+      data.wakes?.forEach(news => void wake(news))
 
       return data
     }
@@ -1912,7 +2260,7 @@ export default {
         area: ROUTES_AREA,
         title: PROJECTS_TITLE,
         data: { path: PROJECTS_PATH },
-        render: () => jsx(ProjectsPage, { load, refresh, rest: ctx.rest })
+        render: () => jsx(ProjectsPage, { load, refresh, rest: ctx.rest, storage: ctx.storage })
       },
       {
         id: 'projects-nav',

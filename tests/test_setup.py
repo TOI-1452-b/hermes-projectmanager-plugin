@@ -110,6 +110,23 @@ class SetupTest(g.Gateway):
         # The new agent has our tools at once, and works in its folder.
         manager = self.start(done["start"], ask("submit_plan", {"plan": "1. Write."}))
         self.approve(self.waiting("plan"))
+        self.assertEqual(self.get(f"{API}/projects/test-project/tasks"), (200, {"tasks": []}))
+        self.page.send(manager, "pm-test-project", ask("create_task", {"title": "Write", "description": "D"}), "t0")
+        task = self.until(lambda: next(iter(self.get(f"{API}/projects/test-project/tasks")[1]["tasks"]), None),
+                          "No task arrived")
+        self.assertEqual((task["title"], task["status"], task["agent"], task["session_id"], task["notes"]),
+                         ("Write", "todo", "pm-test-project", manager, []))
+        self.assertEqual(self.get(f"{API}/projects/missing/tasks")[0], 404)
+
+        # The work of another agent: the Project Manager hands the review to the CEO, and a page starts the CEO's turn.
+        other, _ = store.add_task(self.path, "test-project", "Check", "D", "second", "")
+        store.change_task(self.path, "test-project", other["id"], lambda row: {"status": "in_review"})
+        self.page.send(manager, "pm-test-project", ask("review_task", {
+            "task": other["id"], "decision": "ask_ceo", "comment": "Is it in scope?"}), "t0b")
+        wake = self.until(lambda: next(iter(self.get(f"{API}/requests")[1]["wakes"]), None), "The CEO is not started")
+        self.assertEqual((wake["agent"], wake["session_id"]), ("ceo", session))
+        self.page.send(wake["session_id"], wake["agent"], wake["message"], wake["submission_id"])
+        self.until(lambda: not self.get(f"{API}/requests")[1]["wakes"], "The CEO never heard the news")
         self.page.send(manager, "pm-test-project", ask("report_status", {"summary": "Half done."}), "t1")
         self.until(lambda: store.list_projects(self.path)[0]["report"], "No report arrived")
         (folder / "result.md").write_text("Done")

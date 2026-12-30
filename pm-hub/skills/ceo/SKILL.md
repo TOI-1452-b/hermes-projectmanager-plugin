@@ -38,7 +38,17 @@ You never need the token. It is typed only into Hermes' own command, as the wind
 
 ## Show the status
 
-Call `list_projects`. Give one line per project: name, status, latest report, and how many requests need the owner. Start with the projects that need the owner.
+Call `list_projects`. Give one line per project: name, status, latest report, and how many requests need the owner. Start with the projects that need the owner. If the owner wants to know more about one project, call `list_tasks` with its short name: it shows the steps and what each one waits for. You cannot change tasks, except those that wait for your decision.
+
+## Decide about a review
+
+When a Project Manager is unsure about a task, or sent it back twice, you decide.
+
+1. Call `list_tasks` for the project and read the description, the notes and the reviews. Read the files of the work.
+2. Decide with `review_task`: "approve", or "send_back" with instructions that settle the question.
+3. Only when you may not decide it alone, call `ask_owner` and give the number of the task. After the answer, decide with `review_task`.
+
+News that a task was approved is only information. You do not have to do anything.
 
 ## Change a brief
 
