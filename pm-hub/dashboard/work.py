@@ -34,7 +34,9 @@ def goal(project: str, plan: str) -> str:
         f'Work plan for the project "{project}". This goal is reached only when the finished work was handed in with '
         "submit_result. When a decision or an answer from the owner is missing, send it with ask_owner and end the "
         "turn: the goal is then blocked on the user, and it is not reached. The same is true while a new plan or a "
-        f"request for access waits for the owner. The approved plan: {plan}")
+        "request for access waits for the owner. When employees do the open tasks and nothing is left for the Project "
+        "Manager to do right now, it ends the turn and must wait a fixed period of 600 seconds before it can act again. "
+        f"The approved plan: {plan}")
     return text if len(text) <= _GOAL_LIMIT else f"{text[:_GOAL_LIMIT]} … The full plan is in this chat."
 
 
@@ -59,7 +61,8 @@ def halted(row: dict, turns: int) -> bool:
 
 
 def state(row: dict, limits: dict, started: int, now: int) -> dict:
-    """``row``: the notes, with the project's status and how many requests of the agent wait for the owner.
+    """``row``: the notes, with the project's status and how many requests of the agent wait for the owner,
+    and ``helped``: whether employees have open tasks.
     ``started``: when this gateway started. ``restart`` in the result: a restart cut the work off."""
     def is_(name: str, why: str = "", restart: bool = False) -> dict:
         return {"state": name, "why": why, "restart": restart}
@@ -75,6 +78,9 @@ def state(row: dict, limits: dict, started: int, now: int) -> dict:
         return is_("stalled", f"Nothing happened for more than {silent} minutes, although a turn is still running.")
     if row["waiting"]:
         return is_("waiting")
+    if not row["running"] and row.get("helped") and row["verdict"] not in ("stopped", "failed"):
+        # Its employees work. What they hand in starts its next turn.
+        return is_("working", "Its employees are working.")
     if not row["running"] and halted(row, turns):
         if row["verdict"] == "continue":
             return is_("paused", f"It used all {turns} turns it may take without you.")

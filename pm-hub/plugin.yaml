@@ -1,18 +1,29 @@
 name: pm-hub
-version: 0.9.1
+version: 0.10.0
 description: Pm-ai-hub, project management for Hermes agents. A CEO sets up projects, Project Managers do the work, and you decide in Company · Inbox.
 requires_hermes: ">=1.1.1"
+# Only read when the owner approved one entry of the vault for an employee.
+optional_env:
+  - OP_SERVICE_ACCOUNT_TOKEN
+  - BWS_ACCESS_TOKEN
 provides_tools:
   - ask_owner
+  - assign_task
+  - change_mode
   - create_task
   - get_project
+  - hire_employee
+  - list_employees
   - list_projects
   - list_roles
   - list_tasks
   - propose_project
   - propose_role
+  - read_vault_entry
+  - release_employee
   - report_status
   - request_access
+  - request_employee
   - review_task
   - start_vault_setup
   - submit_plan

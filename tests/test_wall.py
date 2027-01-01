@@ -362,14 +362,14 @@ class RoleTest(Offline):
 
     def test_a_role_exists_only_after_the_owner_approved_it(self):
         self.call("propose_role", NEW)
-        self.assertEqual(self.names(), [CEO, MANAGER])
+        self.assertEqual(self.names(), [CEO, MANAGER, *roles.MODES])
         request = store.list_requests(self.path)[0]
         for part in ("Reads its own project", "Checks results.", "get_project", "Ask before anything else.",
                      "You check results.", "Asks the owner."):
             self.assertIn(part, request["body"])
         row = store.answer_request(self.path, request["id"], "approved")
         self.assertIn("Company · Roles", store.answer_message(row))
-        self.assertEqual(self.names(), [CEO, MANAGER, "reviewer"])
+        self.assertEqual(self.names(), [CEO, MANAGER, *roles.MODES, "reviewer"])
         self.assertIn("already", self.call("propose_role", NEW))
 
         # The approved role is what the wall and the tool layer use.
@@ -398,7 +398,7 @@ class RoleTest(Offline):
 
     def test_the_built_in_roles_cannot_be_changed(self):
         change = {k: v for k, v in NEW.items() if k != "name"}
-        for role in (CEO, MANAGER):
+        for role in (CEO, MANAGER, *roles.MODES):
             self.assertIn("built in", self.call("update_role", {**change, "role": role}))
         self.assertIn("no role", self.call("update_role", {**change, "role": "missing"}))
 

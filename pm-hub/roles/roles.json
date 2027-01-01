@@ -6,13 +6,13 @@
     "access": "read",
     "access_method": "Fixed. The CEO cannot get more access.",
     "rules": [
-      "Ask the owner before you create a project, a role, or anything that leaves the company.",
+      "Ask the owner before you create a project, a role, or anything that leaves the company. You may hire employees with the modes Reader and Worker yourself.",
       "You can read every project folder. You cannot change anything in one."
     ]
   },
   "project-manager": {
     "name": "Project Manager",
-    "description": "Does the work of one project and reports to the owner.",
+    "description": "Is responsible for one project, leads its employees and reports to the owner.",
     "folder": "project",
     "access": "read-write",
     "access_method": "Asks the owner with request_access, one folder at a time.",
@@ -21,6 +21,55 @@
     "rules": [
       "Ask the owner before you start work, touch anything outside your folder, send anything out of the company, or close the project.",
       "You decide alone how you work inside your folder."
+    ]
+  },
+  "reader": {
+    "name": "Reader",
+    "description": "Employee that reads and checks.",
+    "folder": "project",
+    "access": "read",
+    "in_words": "Reads its own project and its tasks",
+    "access_method": "The CEO changes the mode. Extended needs the owner.",
+    "toolsets_off": [
+      "clarify",
+      "web"
+    ],
+    "rules": [
+      "You may read your project folder. You cannot write files or use the web. Put your result into the note of the task.",
+      "Ask your Project Manager when something is missing or unclear: a note on the task, with question set to true.",
+      "Nothing leaves the company, and you do not decide about money, deadlines or scope."
+    ]
+  },
+  "worker": {
+    "name": "Worker",
+    "description": "Employee that does the tasks of a project.",
+    "folder": "project",
+    "access": "read-write",
+    "in_words": "Reads and writes its own project, searches the web and reads pages",
+    "access_method": "The CEO changes the mode. Extended needs the owner.",
+    "toolsets_off": [
+      "clarify"
+    ],
+    "rules": [
+      "You may read and write in your project folder, search the web and read pages.",
+      "Ask your Project Manager when something is missing or unclear: a note on the task, with question set to true.",
+      "Nothing leaves the company, and you do not decide about money, deadlines or scope."
+    ]
+  },
+  "extended": {
+    "name": "Extended",
+    "description": "Worker with one extra.",
+    "folder": "project",
+    "access": "read-write",
+    "in_words": "Like a Worker, plus one extra that you approved",
+    "access_method": "The CEO changes the mode. Extended needs the owner.",
+    "toolsets_off": [
+      "clarify"
+    ],
+    "rules": [
+      "You may read and write in your project folder, search the web and read pages. Besides that you have one extra, and nothing more.",
+      "Ask your Project Manager when something is missing or unclear: a note on the task, with question set to true.",
+      "Apart from your extra nothing leaves the company, and you do not decide about money, deadlines or scope."
     ]
   }
 }

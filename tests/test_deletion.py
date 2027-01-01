@@ -170,6 +170,36 @@ class ServerTest(unittest.TestCase):
         self.assertIn("finished", self.advance(shown=[]))
         self.assertTrue((self.home / "profiles" / "pm-alpha").exists())
 
+    def test_the_employees_go_with_their_project(self):
+        def hire(agent, slug, mode="worker", extra=None, target=None, ready=True):
+            store.begin_hire(self.path, agent, slug, mode, "v", agent, "J", extra, target, "CEO")
+            if ready:
+                self.make_agent(agent, slug)
+                store.finish_hire(self.path, agent)
+
+        store.archive_project(self.path, "alpha", False)
+        hire("emp-working", "alpha")
+        hire("emp-released", "alpha")
+        hire("emp-half", "alpha", ready=False)  # Hermes was stopped before it existed
+        hire("emp-other", "alpha-2", "extended", "read_project", "alpha")
+        store.release_employee(self.path, "emp-released")
+        store.archive_project(self.path, "alpha", True)
+        shown = [a["agent"] for a in self.preview()["agents"]]
+        self.assertEqual(set(shown), {"pm-alpha", "emp-working", "emp-released", "emp-half"})
+        self.assertIn("not in the list you saw", self.refused())  # the owner has to see all of them
+        done, gone = self.advance(shown=shown), set()
+        while "agent" in done.get("todo", {}):
+            agent = done["todo"]["agent"]
+            gone.add(agent)
+            self.remove_agent(agent)
+            done = self.advance(shown=shown, did=f"agent:{agent}")
+        self.assertEqual(gone, {"pm-alpha", "emp-working", "emp-released"})
+        self.assertEqual([row["agent"] for row in store.list_employees(self.path)], ["emp-other"])
+        self.assertEqual((store.list_projects(self.path, only="alpha"), store.staff_log(self.path, "alpha")), ([], []))
+        self.assertIsNone(store.find_agent(self.path, "emp-released"))
+        # Nobody keeps an access to a folder that is gone.
+        self.assertEqual(store.find_agent(self.path, "emp-other")["role"], "worker")
+
     def test_what_the_server_refuses(self):
         for name in ("", "alpha", "Alpha ", "Alpha-2"):
             self.assertIn("does not match", self.refused(name))
@@ -427,7 +457,7 @@ class GatewayTest(g.Gateway):
                 session = chat
         self.page.call("profiles.create", {"name": "pm-stranger", "soul": "Mine", "no_alias": True})
         chat = {"session_id": session, "profile": "pm-throwaway"}
-        self.until(lambda: not deletion._is_working(HOME / "profiles" / "pm-throwaway"), "The first turn never ended")
+        self.until(lambda: not deletion.is_working(HOME / "profiles" / "pm-throwaway"), "The first turn never ended")
         self.page.call("cron.manage", {"action": "add", "name": "job", "schedule": "every 2h", "prompt": "x",
                                        "profile": "pm-throwaway"})
         self.page.call("session.resume", {**chat, "omit_messages": True})

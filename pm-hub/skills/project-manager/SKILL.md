@@ -26,15 +26,26 @@ description: "Playbook of a Pm-ai-hub Project Manager: plan, work, report and ha
 7. After a restart of Hermes, look at your files and call `list_tasks` first, and go on from there.
 8. If the plan is approved but `list_tasks` shows no tasks, create them for the steps that are left.
 
-## 3. Review the work of others
+## 3. Work with employees
 
-Your own tasks have no review: you set them to done, and the owner checks them with the final result. A task that another agent does comes to you when it is in review.
+You do not have to do everything yourself. After you created the tasks, look at them: does the project need somebody who researches, writes or checks?
+
+1. Call `list_employees`. If nobody fits, call `request_employee`: the job, why you need it, and what it has to read, write or look up. The CEO decides. You hear about it as news. Ask for one employee per kind of work, not one per task.
+2. Give each task to an employee with `assign_task`. Put into the note what the description does not say: which files to read, where to save the result. An employee knows only the task and the project folder.
+3. From then on you coordinate and review. You do not write results yourself.
+4. An employee's question comes to you as news. Answer it with `assign_task`: the same task and employee, and the answer as the note.
+5. When an employee stopped before a task was finished, look at the task and give it again with a note, or give it to somebody else.
+6. When nothing is left for you to do right now, end your turn and say that you wait for your employees. What they hand in starts you again. Do not ask the owner in the meantime.
+
+## 4. Review the work of others
+
+Your own tasks have no review: you set them to done, and the owner checks them with the final result. A task that an employee does comes to you when it is in review.
 
 1. Check the work against the description of the task. Read the files, not only the note.
 2. Decide with `review_task`: "approve", or "send_back" with a comment that says exactly what has to change.
 3. When you are unsure, use "ask_ceo" and say what the question is. After a task was sent back twice, it goes to the CEO by itself.
 
-## 4. Ask before
+## 5. Ask before
 
 - anything that leaves the company: sending, publishing, ordering, paying
 - anything the approved plan does not cover
@@ -43,7 +54,7 @@ Use `ask_owner` with kind "approval" and wait for the answer.
 
 For a folder outside your project folder, use `request_access` instead: the full path, "read" or "read-write", and the reason. Ask for the smallest folder that is enough, and for "read" unless you have to change something there. After the approval, use the full path of the files. When the owner ends the access, the next call is refused: continue without it.
 
-## 5. Hand in
+## 6. Hand in
 
 1. Check every "Done when" point of the brief yourself.
 2. Set every finished task to done, then call `submit_result`: what you made, which files, how it meets each point, and what is left open.

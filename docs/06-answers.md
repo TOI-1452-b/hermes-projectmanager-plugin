@@ -28,7 +28,7 @@ Hermes' projects are coding folders. Ours are called "Company Projects" in the s
 
 ## Why does the page create the agent?
 
-A tool or a REST route of a plugin has no public way to create an agent. Only a connected page can call `profiles.create`. So an approval outside the Webapp cannot create a project, as the ticket says.
+A tool or a REST route of a plugin has no public way to create an agent. Only a connected page can call `profiles.create`. (Since VITA-245 employees are created with Hermes' own command instead, see [15](15-answers.md). A project still needs the page.) So an approval outside the Webapp cannot create a project, as the ticket says.
 
 ## How does a failed step leave nothing behind?
 

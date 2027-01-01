@@ -8,7 +8,7 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from hermes_sdk.services import DashboardServices
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 def _load(name: str):
@@ -37,6 +37,8 @@ _LATE_MS = 30_000
 _SETUP_LATE_MS = 400_000
 # An agent at work hears news by itself within seconds, when its next turn starts.
 _WAKE_MS = 15_000
+# After a start of Hermes an employee gets this long before its Project Manager hears that a restart cut it off.
+_RESTART_MS = 20_000
 
 
 class Answer(BaseModel):
@@ -58,6 +60,11 @@ class Deletion(BaseModel):
 
 class Setup(BaseModel):
     request: int | None = None  # the approved proposal, or None to create the CEO
+
+
+class Limits(BaseModel):
+    employees: int = Field(ge=0, le=20)
+    working: int = Field(ge=1, le=20)
 
 
 class RoleVersion(BaseModel):
@@ -176,9 +183,40 @@ class Backend:
             return states, restarts
 
         def wakes(path: Path) -> list[dict]:
-            """The agents a page has to start, because they must act on a review."""
-            return [{**row, "message": store.NEWS_MESSAGE, "submission_id": f"pm-hub-news-{row['id']}-{store.STARTED}"}
-                    for row in store.list_wakes(path, _WAKE_MS)]
+            """The agents a page has to start, because they must act on news. Of the employees of a project only as many
+            as the owner lets work at the same time. The others wait for their turn."""
+            root, limits = home(), {row["project"]: row["max_working"] for row in store.list_projects(path)}
+            working: dict[str, int] = {}
+            at_work = set()
+            for person in store.list_employees(path):
+                if person["hired_at"] is None:
+                    continue
+                if is_working(root, person["agent"]):
+                    at_work.add(person["agent"])
+                    working[person["project"]] = working.get(person["project"], 0) + 1
+                elif time.time() * 1000 - store.STARTED > _RESTART_MS:
+                    store.check_after_restart(path, person["agent"])
+            found = []
+            for row in store.list_wakes(path, _WAKE_MS):
+                if row["employee"]:
+                    if row["agent"] in at_work or working.get(row["project"], 0) >= limits[row["project"]]:
+                        continue
+                    working[row["project"]] = working.get(row["project"], 0) + 1
+                started = {"title": row["name"], "cwd": str(projects.folder(root, row["project"]))} if row["first"] else None
+                found.append({"agent": row["agent"], "session_id": row["session_id"], "message": store.NEWS_MESSAGE,
+                              "submission_id": f"pm-hub-news-{row['id']}-{store.STARTED}", "first": started})
+            return found
+
+        def is_working(root: Path, agent: str) -> bool:
+            try:
+                return deletion.is_working(projects.agent_home(root, agent))
+            except deletion.Refused:
+                return True  # Not known, so it is not started now.
+
+        def for_owner(row: dict) -> dict:
+            """An employee, as the pages show it."""
+            return {**{key: row[key] for key in ("agent", "name", "job", "mode", "approved_by", "open_tasks", "hired_at")},
+                    "mode_name": roles.BUILT_IN[row["mode"]]["name"], "extra": roles.extra_in_words(row["extra"], row["target"])}
 
         @router.get("/requests")
         def requests() -> dict:
@@ -186,9 +224,13 @@ class Backend:
             _, restarts = look_at_work(path)
             jobs = store.list_work(path)
             setups = {row["request"]: setup_state(row) for row in store.list_setups(path)}
+            staff = {row["agent"] for row in store.list_employees(path)}
             return {"requests": [{**_for_page(row, jobs), "setup": setups.get(row["id"])}
                                  for row in store.list_requests(path)],
-                    "projects": store.list_projects(path), "restarts": restarts, "wakes": wakes(path)}
+                    "projects": store.list_projects(path), "restarts": restarts, "wakes": wakes(path),
+                    # Employees whose mode changed. A page gives them the text and the tools of the new one.
+                    "new_modes": [f"{row['agent']}:{row['version']}" for row in (agents_by_role(path, home()) if staff else ())
+                                  if row["agent"] in staff and not row["up_to_date"]]}
 
         @router.post("/requests/{request}/answer")
         def answer(request: int, body: Answer) -> dict:
@@ -210,13 +252,16 @@ class Backend:
             agents = {row["agent"]: row for row in store.list_agents(path)}
             states, _ = look_at_work(path)
             deletions = {row["project"]: row for row in store.list_deletions(path)}
+            staff: dict[str, list[dict]] = {}
+            for row in store.list_employees(path):
+                staff.setdefault(row["project"], []).append(for_owner(row))
             ceo = next((row for row in agents.values() if row["role"] == "ceo"), None)
             setup = next((row for row in store.list_setups(path) if row["request"] is None), None)
             return {
                 "vault": store.vault(path),
                 "ceo": ceo and {**ceo, "start": _first_message(root, ceo)},
                 "setup": setup and setup_state(setup),
-                "projects": [{**row, "work": states.get(row["project"]),
+                "projects": [{**row, "work": states.get(row["project"]), "employees": staff.get(row["project"], []),
                               "deletion": deletion.state(deletions.get(row["project"])), "start": row["project_manager"] and
                               _first_message(root, agents[row["project_manager"]], row)}
                              for row in store.list_projects(path)],
@@ -227,6 +272,10 @@ class Backend:
             manager = find_project(slug)["project_manager"]
             return {"folder": str(projects.folder(home(), slug)), "brief": projects.read_brief(home(), slug),
                     "grants": store.list_grants(database(), manager) if manager else [],
+                    "staff_log": [{**{key: row[key] for key in ("id", "name", "event", "decided_by", "at")},
+                                   "mode_name": roles.BUILT_IN.get(row["mode"], {"name": ""})["name"],
+                                   "extra": roles.extra_in_words(row["extra"], row["target"])}
+                                  for row in store.staff_log(database(), slug)[:50]],
                     **projects.list_files(home(), slug)}
 
         @router.get("/projects/{slug}/tasks")
@@ -295,6 +344,14 @@ class Backend:
             except OSError as error:
                 raise HTTPException(404, "This download is not there any more. Start it again.") from error
 
+        @router.post("/projects/{slug}/limits")
+        def limits(slug: str, body: Limits) -> dict:
+            """Only the owner's page sets them. No agent has a tool for it."""
+            find_project(slug)
+            store.set_limits(database(), slug, body.employees, body.working)
+            announce("projects.changed")
+            return {"ok": True}
+
         @router.post("/projects/{slug}/{change}")
         def archive(slug: str, change: Literal["archive", "reopen"]) -> dict:
             find_project(slug)
@@ -326,25 +383,35 @@ class Backend:
             return {**result, "tell": tell and {
                 **tell, "message": store.VAULT_MESSAGE, "submission_id": f"pm-hub-vault-{time.time_ns()}"}}
 
+        def agents_by_role(path: Path, root: Path) -> list[dict]:
+            """For each agent what its role says it must have."""
+            custom, names = store.list_roles(path), {row["project"]: row["name"] for row in store.list_projects(path)}
+            staff, agents = {row["agent"]: row for row in store.list_employees(path)}, []
+            for row in store.list_agents(path):
+                role, person = roles.find(row["role"], custom), staff.get(row["agent"])
+                if role is None or (row["role"] in roles.MODES and (person is None or person["hired_at"] is None)):
+                    continue  # released, or just being created
+                folder = projects.folder(root, row["project"]) if row["project"] else roles.company(root)
+                more = (person["name"], person["job"], roles.extra_in_words(person["extra"], person["target"])) if person else ()
+                soul, off = roles.text(row["role"], role, folder, names.get(row["project"], ""), *more), roles.toolsets_off(role)
+                agents.append({"agent": row["agent"], "role": role["name"], "soul": soul, "folder": str(folder),
+                               "toolsets_off": off, "goal_turns": role.get("goal_turns"),
+                               "version": roles.version(soul, off),
+                               "up_to_date": row["role_version"] == roles.version(soul, off)})
+            return agents
+
         @router.get("/roles")
         def role_list() -> dict:
             """The roles, and for each agent what its role says it must have. The page compares and re-applies."""
             path, root = database(), home()  # once, as in project_list
             custom, names = store.list_roles(path), {row["project"]: row["name"] for row in store.list_projects(path)}
-            agents = []
-            for row in store.list_agents(path):
-                role = roles.find(row["role"], custom)
-                if role is None:
-                    continue
-                folder = projects.folder(root, row["project"]) if row["project"] else roles.company(root)
-                soul = roles.text(row["role"], role, folder, names.get(row["project"], ""))
-                agents.append({"agent": row["agent"], "role": role["name"], "soul": soul, "folder": str(folder),
-                               "toolsets_off": roles.TOOLSETS_OFF, "goal_turns": role.get("goal_turns"),
-                               "version": roles.version(soul),
-                               "up_to_date": row["role_version"] == roles.version(soul)})
+            who: dict[str, list[dict]] = {}
+            for row in store.list_employees(path):
+                who.setdefault(row["mode"], []).append({"name": row["name"], "project": names[row["project"]]})
+            agents = agents_by_role(path, root)
             return {"plugin": roles.PLUGIN, "agents": agents, "roles": [
                 {"role": key, "name": role["name"], "description": role["description"],
-                 "access": roles.access_in_words(role)}
+                 "access": roles.access_in_words(role), "employees": who.get(key, [])}
                 for key, role in [*roles.BUILT_IN.items(), *((row["role"], row) for row in custom)]]}
 
         @router.post("/agents/{agent}/role")

@@ -12,6 +12,18 @@ from pathlib import Path
 
 CEO = "ceo"
 PROJECT_MANAGER = "project-manager"
+EXTENDED = "extended"
+# The access modes of employees. The mode is the role of the agent.
+MODES = ("reader", "worker", EXTENDED)
+# An employee whose work ended. It is no role with rules: it may do nothing.
+RELEASED = "released"
+
+# The one thing more an Extended employee can get, each for one named target.
+EXTRAS = {
+    "send_messages": "Send emails or messages to people outside the company, with the connected service {}",
+    "read_vault_entry": "Read this one entry of the vault: {}",
+    "read_project": "Read the folder of the project {}",
+}
 
 _TEXTS = Path(__file__).parent.parent / "roles"
 PLUGIN = json.loads((Path(__file__).parent / "manifest.json").read_text(encoding="utf-8"))["version"]
@@ -43,7 +55,17 @@ def company(home: Path) -> Path:
     return home / "workspace" / "company"
 
 
+def extra_in_words(extra: str | None, target: str | None) -> str:
+    return EXTRAS[extra].format(target) if extra else ""
+
+
+def toolsets_off(role: dict) -> tuple[str, ...]:
+    return (*TOOLSETS_OFF, *role.get("toolsets_off", ()))
+
+
 def access_in_words(role: dict) -> str:
+    if "in_words" in role:
+        return role["in_words"]
     if role["folder"] == "company":
         return "Reads all projects, changes nothing in them"
     return "Reads and writes its own project" if role["access"] == "read-write" else "Reads its own project"
@@ -99,18 +121,21 @@ def reach(key: str, role: dict, home: Path, project: str | None, grants: list[di
                  grants=tuple((Path(grant["folder"]), grant["mode"] == "read-write") for grant in grants))
 
 
-def text(key: str, role: dict, folder: Path, project: str = "") -> str:
-    """The role text an agent of this role is created with."""
-    source = role["text"] if "text" in role else (_TEXTS / f"{key}.md").read_text(encoding="utf-8")
+def text(key: str, role: dict, folder: Path, project: str = "", name: str = "", job: str = "", extra: str = "") -> str:
+    """The role text an agent of this role is created with. ``name``, ``job`` and ``extra``: of an employee."""
+    source = role["text"] if "text" in role else (_TEXTS / f"{'employee' if key in MODES else key}.md").read_text(encoding="utf-8")
     rules = "\n".join(f"- {rule}" for rule in role["rules"])
     if "text" in role:
         source = f"{source.strip()}\n\nYour folder is {{folder}}\n\nYour rules:\n{{rules}}\n"
-    for name, value in (("rules", rules), ("folder", str(folder)), ("project", project)):
+    for name, value in (("rules", rules), ("folder", str(folder)), ("project", project), ("mode", role["name"]),
+                        ("extra", f"\nThe one extra the owner approved for you: {extra}." if extra else ""), ("name", name),
+                        # Last: these are words of the CEO, and nothing in them is replaced.
+                        ("job", job)):
         source = source.replace(f"{{{name}}}", value)
     return source
 
 
-def version(soul: str) -> str:
+def version(soul: str, off: tuple[str, ...] = TOOLSETS_OFF) -> str:
     """Changes with the text and the tools of a role, and with every version of the plugin, whose code each agent
     has to load again. So agents that have something old are found."""
-    return hashlib.sha256(json.dumps([PLUGIN, soul, TOOLSETS_OFF]).encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps([PLUGIN, soul, off]).encode()).hexdigest()[:16]

@@ -32,7 +32,8 @@ hub = load_package()
 registry = hub.registry
 store = registry.store
 work = sys.modules[f"{hub.__name__}.dashboard.work"]
-CEO, MANAGER = registry.CEO, registry.PROJECT_MANAGER
+CEO, MANAGER, MODES = registry.CEO, registry.PROJECT_MANAGER, registry.MODES
+ELSEWHERE = {"review_task", "request_employee", "hire_employee", "change_mode", "release_employee", "assign_task"}
 QUESTION = {"kind": "approval", "subject": "May I send the offer?", "body": "It goes to the client today."}
 
 
@@ -199,9 +200,13 @@ class LayerTest(unittest.TestCase):
         may = {
             None: set(),
             CEO: {"list_projects", "get_project", "list_roles", "ask_owner", "propose_project", "update_brief",
-                  "propose_role", "update_role", "start_vault_setup", "list_tasks", "review_task"},
+                  "propose_role", "update_role", "start_vault_setup", "list_tasks", "review_task", "hire_employee",
+                  "change_mode", "release_employee", "list_employees"},
             MANAGER: {"list_projects", "get_project", "ask_owner", "submit_plan", "report_status",
-                      "submit_result", "request_access", "create_task", "update_task", "list_tasks", "review_task"},
+                      "submit_result", "request_access", "create_task", "update_task", "list_tasks", "review_task",
+                      "request_employee", "list_employees", "assign_task"},
+            **{mode: {"list_tasks", "update_task"} for mode in MODES},
+            "released": set(),
         }
         role = {"description": "D", "folder": "project", "access": "read", "tools": [], "access_method": "M",
                 "rules": ["R"], "text": "T"}
@@ -214,6 +219,9 @@ class LayerTest(unittest.TestCase):
             "update_brief": {"project": "alpha", "brief": "B"}, "submit_result": {"summary": "Done."},
             "create_task": {"title": "New", "description": "D"}, "update_task": {"task": 1, "status": "done"},
             "review_task": {"task": 1, "decision": "approve", "comment": "C"},
+            "request_employee": {"job": "J", "reason": "R"}, "assign_task": {"task": 1, "employee": "nobody"},
+            "hire_employee": {"project": "alpha", "name": "N", "job": "J", "mode": "reader"},
+            "change_mode": {"employee": "nobody", "mode": "reader"}, "release_employee": {"employee": "nobody"},
         }
         registry.projects.create_folder(Path(self.home), "alpha", "Old")
         self.be(MANAGER, "alpha")
@@ -228,11 +236,12 @@ class LayerTest(unittest.TestCase):
             if role is None:
                 store.remove_agent(self.path, self.agent)
             else:
-                self.be(role, "alpha" if role == MANAGER else None)
+                self.be(role, None if role == CEO else "alpha")
+            store.change_task(self.path, "alpha", 1, lambda row: {"status": "todo"})
             for entry in registry.TOOLS:
-                if entry.name == "review_task" and role is not None:
-                    continue  # it needs another agent: see ReviewTest
-                arguments = examples.get(entry.name, {})
+                if entry.name in ELSEWHERE and entry.name in allowed:
+                    continue  # it needs another agent: see ReviewTest and test_employees.py
+                arguments = {**examples.get(entry.name, {}), **({"status": "in_progress"} if entry.name == "update_task" and role in MODES else {})}
                 with self.subTest(role=role, tool=entry.name):
                     refused = "error" in self.call(entry.name, arguments)
                     self.assertEqual(refused, entry.name not in allowed)

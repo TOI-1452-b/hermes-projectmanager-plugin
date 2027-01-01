@@ -184,8 +184,9 @@ async function recover({ agent, message, session_id, submission_id }) {
   }
 }
 
-/** Start the turn of an agent that has to act on a review. The news come with the turn, whoever starts it. */
-async function wake({ agent, message, session_id, submission_id }) {
+/** Start the turn of an agent that has to act on news. The news come with the turn, whoever starts it. An employee
+ *  that never worked has no chat yet: `first` says how to begin one. */
+async function wake(rest, { agent, first, message, session_id, submission_id }) {
   if (recovered.has(submission_id)) {
     return
   }
@@ -193,6 +194,13 @@ async function wake({ agent, message, session_id, submission_id }) {
   recovered.add(submission_id)
 
   try {
+    if (first) {
+      // When another window was faster, the server refuses this one.
+      await startAgent(rest, { ...first, agent, message, submission_id })
+
+      return
+    }
+
     const chat = { session_id, profile: agent }
 
     await openWork(chat, false)
@@ -1133,6 +1141,10 @@ const PROJECT_FILTER = {
 const statusOf = project =>
   project.deletion ? DELETION_INCOMPLETE : project.archived_at ? 'Archived' : PROJECT_STATUS[stateOf(project)]
 
+/** The employees of a project with their mode. Right after an update the server part can still send none. */
+const staffOf = (row, between = ', ') =>
+  (row.employees || []).map(({ mode_name: mode, name }) => `${name} (${mode})`).join(between) || 'None'
+
 const PROJECT_COLUMNS = [
   { id: 'name', label: 'Project', opens: true, cell: row => row.name, title: row => row.name, sort: row => row.name },
   {
@@ -1145,9 +1157,18 @@ const PROJECT_COLUMNS = [
     sort: row => row.project_manager || ''
   },
   {
+    id: 'employees',
+    label: 'Employees',
+    width: '10rem',
+    hide: 64,
+    cell: row => staffOf(row),
+    title: row => staffOf(row, '\n'),
+    sort: row => (row.employees || []).length
+  },
+  {
     id: 'report',
     label: 'Latest report',
-    width: '30%',
+    width: '26%',
     hide: 36,
     cell: row => row.shortReport || 'No report yet',
     title: row => row.shortReport || undefined,
@@ -1221,7 +1242,7 @@ function ProjectList({ beside, filter, hasCeo, kept, onDelete, onFilter, onOpen,
     noMatch: 'No project matches your search',
     onOpen: row => onOpen(row.project),
     rows: rows.filter(PROJECT_FILTER[filter].has),
-    words: row => [row.name, row.project_manager || '', row.shortReport, statusOf(row)],
+    words: row => [row.name, row.project_manager || '', staffOf(row), row.shortReport, statusOf(row)],
     children: jsxs(Fragment, {
       children: [
         beside,
@@ -1686,6 +1707,106 @@ function Grants({ grants, onRevoke }) {
   })
 }
 
+const STAFF_EVENT = { hired: 'hired as', mode: 'is now', released: 'released' }
+
+/** What the owner allows: how many employees, and how many of them at work at once. */
+function StaffLimits({ onSave, project }) {
+  const [typed, setTyped] = useState(null)
+  const values = typed || { employees: String(project.max_employees), working: String(project.max_working) }
+  const valid = /^\d+$/.test(values.employees) && /^\d+$/.test(values.working) && +values.employees <= 20 && +values.working >= 1 && +values.working <= 20
+  const field = (key, label) =>
+    jsxs('label', {
+      className: 'flex items-center gap-2 text-sm',
+      children: [
+        label,
+        jsx(Input, {
+          className: 'w-16',
+          inputMode: 'numeric',
+          onChange: event => setTyped({ ...values, [key]: event.target.value.trim() }),
+          value: values[key]
+        })
+      ]
+    })
+
+  return jsxs('div', {
+    className: 'flex flex-wrap items-center gap-4',
+    children: [
+      field('employees', 'Employees at most (0 to 20)'),
+      field('working', 'At work at the same time (1 to 20)'),
+      typed
+        ? jsx(Button, {
+            disabled: !valid,
+            onClick: () => onSave({ employees: +values.employees, working: +values.working }).then(() => setTyped(null)),
+            size: 'sm',
+            children: 'Save'
+          })
+        : null
+    ]
+  })
+}
+
+/** Who works for the project, with which access, who decided it, and the limits. */
+function Employees({ log, onLimits, project }) {
+  const staff = project.employees || []
+
+  return jsxs('div', {
+    className: 'flex max-w-3xl flex-col gap-3',
+    children: [
+      staff.length
+        ? jsx('ul', {
+            children: staff.map(({ agent, approved_by: by, extra, hired_at: hired, job, mode_name: mode, name, open_tasks: tasks }) =>
+              jsxs(
+                'li',
+                {
+                  className: 'flex flex-col gap-1 border-b border-(--ui-stroke-secondary) py-2 text-sm',
+                  children: [
+                    jsxs('div', {
+                      className: 'flex flex-wrap items-center gap-2',
+                      children: [
+                        jsx('span', { className: 'font-medium', title: agent, children: name }),
+                        jsx(Badge, { variant: extra ? 'warn' : 'muted', children: mode }),
+                        jsx('span', {
+                          className: 'text-xs text-(--ui-text-tertiary)',
+                          children: hired ? `${counted(tasks, 'open task')} · approved by ${by === 'owner' ? 'you' : 'the CEO'}` : 'Is being created…'
+                        })
+                      ]
+                    }),
+                    jsx('p', { className: 'wrap-anywhere', children: withoutPaths(job) }),
+                    extra ? jsx('p', { className: 'wrap-anywhere text-xs text-(--ui-text-secondary)', children: `Extra: ${extra}` }) : null
+                  ]
+                },
+                agent
+              )
+            )
+          })
+        : quiet('No employees. The Project Manager asks the CEO when it needs one.'),
+      project.max_employees === undefined || project.archived_at ? null : jsx(StaffLimits, { onSave: onLimits, project }),
+      log?.length
+        ? jsxs('details', {
+            className: 'text-sm',
+            children: [
+              jsx('summary', { children: 'History' }),
+              jsx('ul', {
+                children: log.map(({ at, decided_by: by, event, extra, id, mode_name: mode, name }) =>
+                  jsx(
+                    'li',
+                    {
+                      className: 'text-xs text-(--ui-text-secondary) wrap-anywhere',
+                      children:
+                        `${exactTime(at)}: ${name} ${STAFF_EVENT[event]}${event === 'released' ? '' : ` ${mode}`}` +
+                        `${extra && event !== 'released' ? ` (${extra})` : ''}, decided by ${by === 'owner' ? 'you' : 'the CEO'}`
+                    },
+                    id
+                  )
+                )
+              })
+            ]
+          })
+        : null
+    ]
+  })
+}
+
 const PROJECT_TABS = { overview: 'Overview', board: 'Board', requests: 'Requests', files: 'Files', brief: 'Brief' }
 
 /** How the work on the approved plan stands, and the button that continues it. */
@@ -1708,7 +1829,7 @@ function Work({ onContinue, project }) {
   })
 }
 
-function ProjectPage({ inbox, onArchive, onBack, onContinue, onDelete, onRevoke, onStart, project, rest }) {
+function ProjectPage({ inbox, onArchive, onBack, onContinue, onDelete, onLimits, onRevoke, onStart, project, rest }) {
   const [tab, setTab] = useState('overview')
   const [file, setFile] = useState(null)
   const { data, isError } = useQuery({
@@ -1751,6 +1872,10 @@ function ProjectPage({ inbox, onArchive, onBack, onContinue, onDelete, onRevoke,
               className: 'text-sm',
               children: [jsx('li', { children: `Open requests: ${project.needs_you}` }), jsx('li', { children: `Files: ${files}` })]
             })
+          }),
+          jsx(Section, {
+            title: 'Employees',
+            children: jsx(Employees, { log: data?.staff_log, onLimits: limits => onLimits(project, limits), project })
           }),
           jsx(Section, {
             title: 'Access',
@@ -2241,6 +2366,7 @@ function ProjectsPage({ load, refresh, rest, storage }) {
         attempt(async () => deliver((await post(rest, `/projects/${row.project}/continue`)).request)).then(refresh),
       onBack: () => setOpen(null),
       onDelete: setDeleting,
+      onLimits: (row, limits) => attempt(() => post(rest, `/projects/${row.project}/limits`, limits)).then(refresh),
       onRevoke: grant => attempt(() => post(rest, `/grants/${grant.request}/revoke`)).then(refresh),
       onStart: start,
       project,
@@ -2349,6 +2475,17 @@ function applyRoles(rest, look) {
   return applying
 }
 
+/** An employee got another mode. The wall knows it at once. Its text and its list of tools come from here. */
+function newModes(rest, changed = []) {
+  const fresh = changed.filter(id => !recovered.has(id))
+
+  if (fresh.length) {
+    // Once for each change. When it fails, a message says so, and the next start of the page tries again.
+    fresh.forEach(id => recovered.add(id))
+    void attempt(() => applyRoles(rest, false))
+  }
+}
+
 async function applyRole(rest, agent) {
   await limit(agent)
   await host.request('profiles.configure', { name: agent.agent, soul: agent.soul })
@@ -2359,7 +2496,7 @@ async function applyRole(rest, agent) {
 }
 
 // The version of this page, the same as in plugin.yaml. After an update Hermes can keep running the old server part.
-const VERSION = '0.9.1'
+const VERSION = '0.10.0'
 
 // One slot, so each message about an update replaces the one before.
 const UPDATE_NOTICE = 'pm-hub-update'
@@ -2476,7 +2613,9 @@ function RoleHub({ rest }) {
   })
 
   const wanted = search.trim().toLowerCase()
-  const shown = data?.roles.filter(role => `${role.name} ${role.access}`.toLowerCase().includes(wanted)) || []
+  // Right after an update the server part can still be the old one, which sends no employees.
+  const holders = role => (role.employees || []).map(({ name, project }) => `${name} (${project})`).join(', ')
+  const shown = data?.roles.filter(role => `${role.name} ${role.access} ${holders(role)}`.toLowerCase().includes(wanted)) || []
   let body
 
   if (shown.length) {
@@ -2488,7 +2627,10 @@ function RoleHub({ rest }) {
             className: 'flex flex-wrap items-baseline gap-x-4 border-b border-(--ui-stroke-secondary) px-3 py-2 text-sm',
             children: [
               jsx('span', { className: 'min-w-40 font-medium', children: role.name }),
-              jsx('span', { className: 'text-(--ui-text-secondary)', children: role.access })
+              jsx('span', { className: 'text-(--ui-text-secondary)', children: role.access }),
+              holders(role)
+                ? jsx('span', { className: 'w-full wrap-anywhere text-xs text-(--ui-text-tertiary)', children: `Employees: ${holders(role)}` })
+                : null
             ]
           },
           role.role
@@ -2563,7 +2705,8 @@ export default {
 
       // Right after an update the server part can still be the old one, which sends none.
       data.restarts?.forEach(work => void recover(work))
-      data.wakes?.forEach(news => void wake(news))
+      newModes(ctx.rest, data.new_modes)
+      data.wakes?.forEach(news => void wake(ctx.rest, news))
 
       return data
     }

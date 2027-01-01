@@ -189,6 +189,52 @@ CREATE TABLE IF NOT EXISTS task_news (
 );
 CREATE INDEX IF NOT EXISTS unread_news ON task_news (agent) WHERE read_at IS NULL;
 
+-- The employees of a project, one row per agent; the row in ``agents`` has the mode as its role. extra and target: the
+-- one thing more that Extended may do. hired_at: empty while the agent is being created. A released one keeps both rows,
+-- because an agent without a role would have no limits. called_at: when a page last began its first chat.
+-- checked_at: the start of the gateway after which it was last checked for work that a restart cut off.
+CREATE TABLE IF NOT EXISTS employees (
+    agent TEXT PRIMARY KEY,
+    project TEXT NOT NULL REFERENCES projects (slug) ON DELETE CASCADE,
+    name TEXT NOT NULL COLLATE NOCASE,
+    job TEXT NOT NULL,
+    extra TEXT,
+    target TEXT,
+    approved_by TEXT NOT NULL CHECK (approved_by IN ('CEO', 'owner')),
+    started_at INTEGER NOT NULL,
+    hired_at INTEGER,
+    released_at INTEGER,
+    called_at INTEGER,
+    checked_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_name ON employees (project, name) WHERE released_at IS NULL;
+
+-- What the CEO asked the owner about the mode Extended: a new employee, or a change for the one in ``agent``.
+CREATE TABLE IF NOT EXISTS employee_proposals (
+    request INTEGER PRIMARY KEY REFERENCES owner_requests (id),
+    project TEXT NOT NULL,
+    agent TEXT,
+    name TEXT NOT NULL,
+    job TEXT NOT NULL,
+    extra TEXT NOT NULL,
+    target TEXT NOT NULL,
+    used_at INTEGER
+);
+
+-- Every hire, change of a mode and release, with who decided it.
+CREATE TABLE IF NOT EXISTS staff_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL REFERENCES projects (slug) ON DELETE CASCADE,
+    agent TEXT NOT NULL,
+    name TEXT NOT NULL,
+    event TEXT NOT NULL CHECK (event IN ('hired', 'mode', 'released')),
+    mode TEXT NOT NULL,
+    extra TEXT,
+    target TEXT,
+    decided_by TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+
 -- Deleted projects, one row each, never removed. When finished_at is set this is the log line: the name, the date and
 -- two numbers, no content. Before that the deletion is incomplete, and project, plan, step and error say how it stands.
 CREATE TABLE IF NOT EXISTS deletions (
@@ -206,7 +252,7 @@ CREATE TABLE IF NOT EXISTS deletions (
 );
 """
 
-_PURPOSES = "purpose IN ('project', 'plan', 'result', 'role', 'access', 'paused')"
+_PURPOSES = "purpose IN ('project', 'plan', 'result', 'role', 'access', 'paused', 'employee')"
 
 # Columns that came after the first version of a table.
 _ADDED = {
@@ -216,6 +262,9 @@ _ADDED = {
         "report": "TEXT",
         "reported_at": "INTEGER",
         "archived_at": "INTEGER",
+        # The owner's limits: how many employees, and how many of them work at the same time.
+        "max_employees": "INTEGER NOT NULL DEFAULT 5",
+        "max_working": "INTEGER NOT NULL DEFAULT 3",
     },
     # The agent's main chat, when its first message was sent, and the version of the role it was set up with.
     # created_here: whether a setup created the agent. Up to version 0.8.4 only a setup ever wrote a row.
@@ -287,6 +336,9 @@ def _now() -> int:
     return time.time_ns() // 1_000_000
 
 
+# A page that begins an employee's first chat has this long before another page may try.
+FIRST_CHAT_MS = 60_000
+
 # What a project's status becomes when the owner approves its plan or its result.
 _AFTER_APPROVAL = {"plan": "working", "result": "finished"}
 
@@ -301,6 +353,7 @@ def list_projects(path: Path, only: str | None = None) -> list[dict]:
     with _open(path) as connection:
         rows = connection.execute(
             "SELECT slug AS project, p.name, goal, p.status, report, reported_at, archived_at, p.created_at,"
+            " max_employees, max_working,"
             " a.agent AS project_manager, a.chat_session, a.started_at,"
             " (SELECT count(*) FROM owner_requests r WHERE r.project = p.slug AND r.status = 'needs_you') AS needs_you,"
             " (SELECT max(updated_at) FROM tasks t WHERE t.project = p.slug) AS tasks_changed_at"
@@ -363,8 +416,13 @@ def list_roles(path: Path) -> list[dict]:
 
 
 def set_agent_chat(path: Path, agent: str, session_id: str, started: bool) -> dict | None:
-    """Remember the agent's main chat. None when its first message was already sent."""
+    """Remember the agent's main chat. None when its first message was already sent, or when another page has just
+    begun the first chat of this employee."""
     with _open(path) as connection:
+        if not started and connection.execute("SELECT 1 FROM employees WHERE agent = ?", (agent,)).fetchone() and (
+                not connection.execute("UPDATE employees SET called_at = ?1 WHERE agent = ?2"
+                                       " AND coalesce(called_at, 0) < ?1 - ?3", (_now(), agent, FIRST_CHAT_MS)).rowcount):
+            return None
         row = connection.execute(
             "UPDATE agents SET chat_session = ?, started_at = ? WHERE agent = ? AND started_at IS NULL RETURNING *",
             (session_id, _now() if started else None, agent)).fetchone()
@@ -481,6 +539,10 @@ def add_request(path: Path, agent: str, role: str, project: str | None, session_
         elif purpose == "access":
             connection.execute("INSERT INTO grants (request, agent, folder, mode) VALUES (?, ?, ?, ?)",
                                (row["id"], agent, proposal["folder"], proposal["mode"]))
+        elif purpose == "employee":
+            connection.execute("INSERT INTO employee_proposals (request, project, agent, name, job, extra, target)"
+                               " VALUES (:request, :project, :agent, :name, :job, :extra, :target)",
+                               {**proposal, "request": row["id"]})
         elif proposal:
             connection.execute("INSERT INTO proposals (request, name, goal, brief) VALUES (?, ?, ?, ?)",
                                (row["id"], proposal["name"], proposal["goal"], proposal["brief"]))
@@ -544,6 +606,11 @@ def answer_request(path: Path, request: int, decision: str, reply: str | None = 
                                " changed_at = excluded.changed_at", (now, request))
         if row and decision == "approved" and row["purpose"] == "access":
             connection.execute("UPDATE grants SET granted_at = ?, ends_at = ? WHERE request = ?", (now, ends_at, request))
+        if row and decision == "approved" and row["purpose"] == "employee":
+            wanted = connection.execute("SELECT * FROM employee_proposals WHERE request = ?", (request,)).fetchone()
+            if wanted["agent"]:  # A new employee is created by the CEO's next call.
+                _set_mode(connection, wanted["agent"], "extended", wanted["extra"], wanted["target"], "owner")
+                connection.execute("UPDATE employee_proposals SET used_at = ? WHERE request = ?", (now, request))
         if row and decision == "approved" and row["purpose"] == "plan":
             connection.execute(
                 "INSERT INTO work (project, agent, session_id, plan, last_activity) VALUES (?, ?, ?, ?, ?)"
@@ -594,7 +661,7 @@ def change_task(path: Path, project: str | None, task: int, decide: Callable[[di
             return None
         row = _task(found)
         changes = decide(row)
-        new = {**row, **{key: changes[key] for key in ("status", "session_id", "with_ceo") if key in changes}}
+        new = {**row, **{key: changes[key] for key in ("status", "session_id", "with_ceo", "agent") if key in changes}}
         if changes["status"] == "waiting":
             wanted = changes.get("request")
             request = connection.execute(
@@ -610,16 +677,18 @@ def change_task(path: Path, project: str | None, task: int, decide: Callable[[di
             connection.execute("INSERT INTO task_news (agent, project, session_id, text, wake, created_at)"
                                " VALUES (?, ?, ?, ?, ?, ?)", (agent, row["project"], session_id, text, wake, now))
         return _task(connection.execute(
-            "UPDATE tasks SET status = ?, session_id = ?, request = ?, with_ceo = ?, notes = ?, reviews = ?,"
+            "UPDATE tasks SET agent = ?, status = ?, session_id = ?, request = ?, with_ceo = ?, notes = ?, reviews = ?,"
             " updated_at = ? WHERE id = ? RETURNING *",
-            (new["status"], new["session_id"], new["request"], new["with_ceo"], json.dumps(new["notes"]),
+            (new["agent"], new["status"], new["session_id"], new["request"], new["with_ceo"], json.dumps(new["notes"]),
              json.dumps(new["reviews"]), now, task)).fetchone())
 
 
 def _task(row: sqlite3.Row) -> dict:
     reviews = json.loads(row["reviews"])
     return {**dict(row), "with_ceo": bool(row["with_ceo"]), "notes": json.loads(row["notes"]), "reviews": reviews,
-            "sent_back": sum(review["decision"] == "send_back" for review in reviews)}
+            # Counted for the agent that has the task now. Older reviews do not say whose work it was.
+            "sent_back": sum(review["decision"] == "send_back" and review.get("agent", row["agent"]) == row["agent"]
+                             for review in reviews)}
 
 
 def take_news(path: Path, agent: str) -> list[str]:
@@ -634,15 +703,19 @@ def take_news(path: Path, agent: str) -> list[str]:
 
 def list_wakes(path: Path, older_than_ms: int) -> list[dict]:
     """The agents that have to act on news and are not at work: their chat, and the first of these news. An agent at
-    work hears it at the start of its next turn anyway."""
+    work hears it at the start of its next turn anyway. ``employee``: whether it is one. ``first``: whether an employee
+    has no chat yet, so a page has to begin one."""
     with _open(path) as connection:
         rows = connection.execute(
-            "SELECT min(n.id) AS id, n.agent, coalesce(nullif(n.session_id, ''), w.session_id, a.chat_session) AS session_id"
+            "SELECT min(n.id) AS id, n.agent, coalesce(nullif(n.session_id, ''), w.session_id, a.chat_session) AS session_id,"
+            " e.agent IS NOT NULL AS employee, e.agent IS NOT NULL AND a.started_at IS NULL AS first, n.project,"
+            " e.name, coalesce(e.called_at, 0) > ? AS called"
             " FROM task_news n JOIN projects p ON p.slug = n.project LEFT JOIN agents a ON a.agent = n.agent"
-            " LEFT JOIN work w ON w.agent = n.agent"
+            " LEFT JOIN employees e ON e.agent = n.agent LEFT JOIN work w ON w.agent = n.agent"
             " WHERE n.read_at IS NULL AND n.wake AND n.created_at <= ? AND p.archived_at IS NULL"
-            " AND NOT coalesce(w.running, 0) GROUP BY n.agent", (_now() - older_than_ms,))
-        return [dict(row) for row in rows if row["session_id"]]
+            " AND NOT coalesce(w.running, 0) GROUP BY n.agent ORDER BY id",
+            (_now() - FIRST_CHAT_MS, _now() - older_than_ms))
+        return [dict(row) for row in rows if (not row["called"] if row["first"] else row["session_id"])]
 
 
 def list_tasks(path: Path, project: str | None = None) -> list[dict]:
@@ -658,7 +731,8 @@ def list_work(path: Path) -> list[dict]:
     """The work of every project that has an approved plan, with what its state depends on."""
     with _open(path) as connection:
         return [dict(row) for row in connection.execute(
-            "SELECT w.*, p.name, p.status, p.archived_at, (SELECT count(*) FROM owner_requests r WHERE r.agent = w.agent"
+            "SELECT w.*, p.name, p.status, p.archived_at, EXISTS (SELECT 1 FROM tasks t JOIN employees e ON e.agent = t.agent"
+            " WHERE t.project = w.project AND e.released_at IS NULL AND t.status IN ('todo', 'in_progress')) AS helped, (SELECT count(*) FROM owner_requests r WHERE r.agent = w.agent"
             " AND r.status = 'needs_you' AND r.purpose IS NOT 'paused') AS waiting"
             " FROM work w JOIN projects p ON p.slug = w.project")]
 
@@ -759,6 +833,181 @@ def revoke_grant(path: Path, request: int) -> bool:
     with _open(path) as connection:
         return bool(connection.execute("UPDATE grants SET revoked_at = ? WHERE request = ? AND granted_at IS NOT NULL"
                                        " AND revoked_at IS NULL", (_now(), request)).rowcount)
+
+
+# --- employees ---
+
+
+def begin_hire(path: Path, agent: str, project: str, mode: str, version: str, name: str, job: str, extra: str | None,
+               target: str | None, approved_by: str) -> None:
+    """Reserve the name and the place, with the limits of the mode, before the agent exists. ``LookupError`` when the
+    project is full or already has an employee with this name."""
+    with _open(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        most = connection.execute("SELECT max_employees FROM projects WHERE slug = ?", (project,)).fetchone()[0]
+        names = [row["name"].casefold() for row in connection.execute(
+            "SELECT name FROM employees WHERE project = ? AND released_at IS NULL", (project,))]
+        if name.casefold() in names:
+            raise LookupError(f"This project already has an employee named {name}.")
+        if len(names) >= most:
+            raise LookupError(f"This project already has {len(names)} employees, and the owner allows at most {most}. "
+                              "Release one that is not needed any more, or give the work to the employees that are there.")
+        connection.execute("INSERT INTO agents (agent, role, project, role_version) VALUES (?, ?, ?, ?)",
+                           (agent, mode, project, version))
+        connection.execute("INSERT INTO employees (agent, project, name, job, extra, target, approved_by, started_at)"
+                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           (agent, project, name, job, extra, target, approved_by, _now()))
+
+
+def finish_hire(path: Path, agent: str, request: int | None = None) -> bool:
+    """The agent exists. False when the project was deleted in the meantime."""
+    now = _now()
+    with _open(path) as connection:
+        row = connection.execute("UPDATE employees SET hired_at = ? WHERE agent = ? AND hired_at IS NULL RETURNING *",
+                                 (now, agent)).fetchone()
+        if row is None:
+            return False
+        connection.execute("UPDATE employee_proposals SET used_at = ? WHERE request = ?", (now, request))
+        _log_staff(connection, agent, "hired", row["approved_by"])
+        _tell_manager(connection, row["project"], f"The CEO hired {row['name']} ({agent}) for your project. The job: "
+                      f"{row['job']} Give this employee its tasks with assign_task.")
+        return True
+
+
+def undo_hire(path: Path, agent: str) -> None:
+    """Forget a hire that did not work, after its agent was removed."""
+    with _open(path) as connection:
+        if connection.execute("DELETE FROM employees WHERE agent = ? AND hired_at IS NULL", (agent,)).rowcount:
+            connection.execute("DELETE FROM agents WHERE agent = ?", (agent,))
+
+
+def list_employees(path: Path, project: str | None = None) -> list[dict]:
+    """The employees that were not released, of one project or of all, also those that are being created."""
+    with _open(path) as connection:
+        return [dict(row) for row in connection.execute(
+            "SELECT e.*, a.role AS mode, (SELECT count(*) FROM tasks t WHERE t.agent = e.agent AND t.project = e.project"
+            " AND t.status != 'done') AS open_tasks FROM employees e JOIN agents a ON a.agent = e.agent"
+            " WHERE e.released_at IS NULL AND (?1 IS NULL OR e.project = ?1) ORDER BY e.project, e.started_at, e.name",
+            (project,))]
+
+
+def find_employee(path: Path, agent: str) -> dict | None:
+    return next((row for row in list_employees(path) if row["agent"] == agent), None)
+
+
+def approved_hire(path: Path, wanted: dict) -> int | None:
+    """The request in which the owner approved exactly this new employee, when it was not used yet."""
+    with _open(path) as connection:
+        row = connection.execute(
+            "SELECT p.request FROM employee_proposals p JOIN owner_requests r ON r.id = p.request"
+            " WHERE r.decision = 'approved' AND p.used_at IS NULL AND p.agent IS NULL AND p.project = :project"
+            " AND p.name = :name AND p.job = :job AND p.extra = :extra AND p.target = :target", wanted).fetchone()
+        return row["request"] if row else None
+
+
+def _set_mode(connection: sqlite3.Connection, agent: str, mode: str, extra: str | None, target: str | None, by: str) -> bool:
+    if not connection.execute("UPDATE employees SET extra = ?, target = ?, approved_by = ? WHERE agent = ?"
+                              " AND hired_at IS NOT NULL AND released_at IS NULL", (extra, target, by, agent)).rowcount:
+        return False
+    connection.execute("UPDATE agents SET role = ? WHERE agent = ?", (mode, agent))
+    _log_staff(connection, agent, "mode", by)
+    return True
+
+
+def set_mode(path: Path, agent: str, mode: str) -> bool:
+    """A mode the CEO decides alone. It counts from the employee's next call on."""
+    with _open(path) as connection:
+        return _set_mode(connection, agent, mode, None, None, "CEO")
+
+
+def release_employee(path: Path, agent: str) -> list[int] | None:
+    """End the work of an employee. Its open tasks go back to To do, to the Project Manager. Returns their numbers, or
+    None when there is no such employee."""
+    now = _now()
+    with _open(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("UPDATE employees SET released_at = ? WHERE agent = ? AND hired_at IS NOT NULL"
+                                 " AND released_at IS NULL RETURNING *", (now, agent)).fetchone()
+        if row is None:
+            return None
+        _log_staff(connection, agent, "released", "CEO")
+        connection.execute("UPDATE agents SET role = 'released' WHERE agent = ?", (agent,))
+        connection.execute("UPDATE task_news SET read_at = ? WHERE agent = ? AND read_at IS NULL", (now, agent))
+        manager = connection.execute("SELECT agent FROM agents WHERE project = ? AND role = 'project-manager'",
+                                     (row["project"],)).fetchone()
+        tasks = [task["id"] for task in connection.execute(
+            "UPDATE tasks SET status = 'todo', agent = ?, session_id = '', with_ceo = 0, request = NULL, updated_at = ?"
+            " WHERE agent = ? AND project = ? AND status != 'done' RETURNING id",
+            (manager["agent"] if manager else agent, now, agent, row["project"]))]
+        listed = f" These tasks are open again: {', '.join(map(str, sorted(tasks)))}." if tasks else ""
+        _tell_manager(connection, row["project"], f"The CEO released {row['name']} ({agent}).{listed}", bool(tasks))
+        return sorted(tasks)
+
+
+def employee_stopped(path: Path, agent: str) -> bool:
+    """An employee ended its turn. When it left tasks unfinished without a question, its Project Manager hears it."""
+    with _open(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM employees WHERE agent = ? AND hired_at IS NOT NULL"
+                                 " AND released_at IS NULL", (agent,)).fetchone()
+        # Unread news start its next turn, so it has not stopped.
+        if row is None or connection.execute("SELECT 1 FROM task_news WHERE agent = ? AND read_at IS NULL AND wake",
+                                             (agent,)).fetchone():
+            return False
+        left = [task["id"] for task in connection.execute(
+            "SELECT * FROM tasks WHERE agent = ? AND project = ? AND status IN ('todo', 'in_progress') ORDER BY id",
+            (agent, row["project"])) if not (json.loads(task["notes"]) or [{}])[-1].get("question")]
+        if not left:
+            return False
+        _tell_manager(connection, row["project"], f"{row['name']} ({agent}) stopped working, and these tasks are not "
+                      f"finished: {', '.join(map(str, left))}. Look at them with list_tasks, then give them again with "
+                      "assign_task and a note.")
+        return True
+
+
+def check_after_restart(path: Path, agent: str) -> bool:
+    """Once after each start of the gateway: a restart ends a turn without a word, so the Project Manager hears about
+    the work it cut off."""
+    with _open(path) as connection:
+        first = connection.execute("UPDATE employees SET checked_at = ?1 WHERE agent = ?2 AND coalesce(checked_at,"
+                                   " started_at) < ?1", (STARTED, agent)).rowcount
+    return bool(first) and employee_stopped(path, agent)
+
+
+def _tell_manager(connection: sqlite3.Connection, project: str, text: str, wake: bool = True) -> None:
+    connection.execute(
+        "INSERT INTO task_news (agent, project, session_id, text, wake, created_at)"
+        " SELECT agent, project, '', ?1, ?2, ?3 FROM agents a WHERE project = ?4 AND role = 'project-manager' AND NOT"
+        " EXISTS (SELECT 1 FROM task_news n WHERE n.agent = a.agent AND n.text = ?1 AND n.read_at IS NULL)",
+        (text, wake, _now(), project))
+
+
+def tell(path: Path, agent: str, project: str, text: str) -> bool:
+    """News an agent has to act on. False when it already waits to be read."""
+    with _open(path) as connection:
+        return bool(connection.execute(
+            "INSERT INTO task_news (agent, project, session_id, text, wake, created_at) SELECT ?1, ?2, '', ?3, 1, ?4"
+            " WHERE NOT EXISTS (SELECT 1 FROM task_news WHERE agent = ?1 AND project = ?2 AND text = ?3"
+            " AND read_at IS NULL)", (agent, project, text, _now())).rowcount)
+
+
+def _log_staff(connection: sqlite3.Connection, agent: str, event: str, by: str) -> None:
+    connection.execute("INSERT INTO staff_log (project, agent, name, event, mode, extra, target, decided_by, at)"
+                       " SELECT e.project, e.agent, e.name, ?, a.role, e.extra, e.target, ?, ? FROM employees e"
+                       " JOIN agents a ON a.agent = e.agent WHERE e.agent = ?", (event, by, _now(), agent))
+
+
+def staff_log(path: Path, project: str) -> list[dict]:
+    """Who was hired, changed and released in a project, newest first."""
+    with _open(path) as connection:
+        return [dict(row) for row in connection.execute(
+            "SELECT * FROM staff_log WHERE project = ? ORDER BY id DESC", (project,))]
+
+
+def set_limits(path: Path, slug: str, employees: int, working: int) -> None:
+    with _open(path) as connection:
+        connection.execute("UPDATE projects SET max_employees = ?, max_working = ? WHERE slug = ?",
+                           (employees, working, slug))
 
 
 # --- deleting a project (``deletion.py``) ---
@@ -865,7 +1114,11 @@ def finish_deletion(path: Path, slug: str) -> dict:
         for table in ("tasks", "task_news"):
             connection.execute(f"DELETE FROM {table} WHERE project = ?", (slug,))
         connection.execute("DELETE FROM work WHERE project = ?", (slug,))
-        for table in ("grants", "proposals", "role_proposals"):
+        # A later project could get the same short name, so nobody keeps the right to read this one.
+        for row in connection.execute("SELECT agent FROM employees WHERE extra = 'read_project' AND target = ?",
+                                      (slug,)).fetchall():
+            _set_mode(connection, row["agent"], "worker", None, None, "owner")
+        for table in ("grants", "proposals", "role_proposals", "employee_proposals"):
             connection.execute(f"DELETE FROM {table} WHERE request IN {of_project}", (slug,))
         for table, column in (("owner_requests", "project"), ("agents", "project"), ("projects", "slug")):
             connection.execute(f"DELETE FROM {table} WHERE {column} = ?", (slug,))
@@ -950,6 +1203,8 @@ _APPROVED = {
     "access": "The folder is open to you now, with everything in it. Use its full path. The owner can end this at any "
               "time. Continue your work.",
     "paused": "",
+    "employee": "If you asked for a new employee, call hire_employee again now with exactly the same values: that creates "
+                "it. If you asked for a change of the mode, it already counts and there is nothing left to do.",
 }
 _TRY_AGAIN = {
     None: "do not do it, and do not look for a way around it. If it is still needed, send a new request with "
@@ -962,6 +1217,8 @@ _TRY_AGAIN = {
             "Without a comment, ask the owner what should change.",
     "access": "you have no access to the folder. Do not look for another way to it. Continue without it. If it is "
               "still needed, send a new request with request_access and say what changed.",
+    "employee": "nobody was hired and no mode changed. Go on with a Reader or a Worker, or with other values that fit "
+                "the owner's comment.",
 }
 
 

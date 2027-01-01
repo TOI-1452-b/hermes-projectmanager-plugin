@@ -49,6 +49,9 @@ check setup "$python" tests/test_setup.py -v
 check work "$python" tests/test_work.py -v
 check vault "$python" tests/test_vault.py -v
 check deletion "$python" tests/test_deletion.py -v
+check employees "$python" tests/test_employees.py -v
+check employee-channels "$python" tests/test_employee_channels.py -v
+check hiring "$python" tests/test_hiring.py -v
 
 failed=0
 for i in "${!names[@]}"; do

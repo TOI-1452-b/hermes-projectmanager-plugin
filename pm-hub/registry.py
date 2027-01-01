@@ -7,9 +7,13 @@ A handler gets a ``Caller``, never the raw call. Who is calling comes from Herme
 database, so nothing the model writes can change it.
 """
 
+import dataclasses
 import json
 import logging
 import os
+import re
+import sqlite3
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from inspect import Parameter, Signature, signature
@@ -18,8 +22,9 @@ from typing import Literal
 
 from hermes_sdk import Plugin, ToolCall, ToolError
 
+from . import staff
 from .dashboard import projects, roles, store, vault
-from .dashboard.roles import CEO, PROJECT_MANAGER
+from .dashboard.roles import CEO, EXTENDED, MODES, PROJECT_MANAGER
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +35,8 @@ ROLE_TEXT_LIMIT = 4000
 TASK_TITLE_LIMIT = 120
 TASK_TEXT_LIMIT = 1000
 SEND_BACK_LIMIT = 2
+# A hire takes one or two minutes, and Hermes ends a tool call after seven. An older unfinished one was interrupted.
+HIRE_LATE_MS = 480_000
 NO_VAULT = ("No vault is connected, so there can be no new project yet. Ask the owner whether they use 1Password or "
             "Bitwarden, then call start_vault_setup.")
 ACCESS_IN_WORDS = {"read": "Read", "read-write": "Read and write"}
@@ -51,6 +58,7 @@ class Caller:
     emit: Callable[[str, dict], object]
     subagent: bool = False
     home: Path = Path()  # the Hermes home all agents share
+    secret: Callable[[str], str | None] = lambda name: None  # a declared secret of this agent
 
     @property
     def scope(self) -> str | None:
@@ -210,7 +218,7 @@ def create_task(caller: Caller, title: str, description: str) -> dict:
 
 
 def update_task(caller: Caller, task: int, status: Literal["todo", "in_progress", "in_review", "waiting", "done"],
-                note: str = "", request: int | None = None) -> dict:
+                note: str = "", request: int | None = None, question: bool = False) -> dict:
     """Move a task that you do yourself on the board. Set it to "in_progress" before you work on it. When it is
     finished, a Project Manager sets its own task to "done", and every other agent sets it to "in_review": then the
     Project Manager reviews it. Set it to "waiting" when an open request to the owner blocks it: send the request
@@ -218,17 +226,25 @@ def update_task(caller: Caller, task: int, status: Literal["todo", "in_progress"
 
     task: the number from create_task or list_tasks.
     note: one or two sentences: what was done, or what is missing.
-    request: only with "waiting", and only when several of your requests are open: the number of the one it needs."""
-    note = note.strip()
+    request: only with "waiting", and only when several of your requests are open: the number of the one it needs.
+    question: only for employees, with "in_progress": the note is a question to your Project Manager. The answer starts
+    you again."""
+    note, employee = note.strip(), caller.role in MODES
     if len(note) > TASK_TEXT_LIMIT:
         raise Refused(f"The note can have at most {TASK_TEXT_LIMIT} characters.")
+    if employee and status == "waiting":
+        raise Refused("You cannot wait for the owner. Ask your Project Manager: status in_progress, your question as the "
+                      "note, and question set to true.")
+    if question and not (employee and status == "in_progress" and note):
+        raise Refused("A question is only for employees: status in_progress, and the question as the note.")
     manager = _find_project(caller, caller.scope)["project_manager"]
+    who = _called(caller)
 
     def decide(row: dict) -> dict:
         if row["agent"] != caller.agent:
             raise Refused(f"{row['agent']} does this task, so you cannot move it. " + (
                 "When it is in review, decide with review_task." if caller.agent == manager else "Work on your own tasks."))
-        if manager and caller.agent != manager:  # somebody else reviews it
+        if employee or (manager and caller.agent != manager):  # somebody else reviews it
             if status == "done":
                 raise Refused("You cannot set your own task to done. Set it to in_review. The Project Manager reviews it.")
             if row["status"] in ("in_review", "done") or row["with_ceo"]:
@@ -237,14 +253,25 @@ def update_task(caller: Caller, task: int, status: Literal["todo", "in_progress"
         elif status == "in_review":
             raise Refused("Nobody reviews their own work. Set your own task to done when it is finished. The owner "
                           "checks it with the final result.")
-        news = [(manager, "", f'Task {task} "{row["title"]}" of {row["agent"]} is ready for your review. Check the work '
-                 "against the description, then decide with review_task.", True)] if status == "in_review" else []
-        return {"status": status, "request": request, "news": news, "note": note and {"status": status, "note": note},
+        about = f'Task {task} "{row["title"]}" of {who}'
+        news = [(manager, "", f"{about} is ready for your review. Check the work against the description, then decide with "
+                 "review_task.", True)] if status == "in_review" else []
+        if question:
+            news = [(manager, "", f"{about} has a question for you: {note} Answer it with assign_task: the same task and "
+                     "employee, and the answer as the note.", True)]
+        return {"status": status, "request": request, "news": [entry for entry in news if entry[0]],
+                "note": note and {"status": status, "note": note, **({"question": True} if question else {})},
                 **({"session_id": _chat(caller)} if _chat(caller) else {})}
 
     row = _change_task(caller, task, decide)
     return {"task": row["id"], "status": row["status"],
             **({"request": row["request"]} if status == "waiting" else {})}
+
+
+def _called(caller: Caller) -> str:
+    """How others know this agent."""
+    found = caller.role in MODES and store.find_employee(caller.database, caller.agent)
+    return f"{found['name']} ({caller.agent})" if found else caller.agent
 
 
 def _change_task(caller: Caller, task: int, decide: Callable[[dict], dict]) -> dict:
@@ -316,7 +343,7 @@ def review_task(caller: Caller, task: int, decision: Literal["approve", "send_ba
                          "and the task with list_tasks, then decide with review_task. Only for what you may not decide "
                          "alone, call ask_owner and give the task.", True))
         return {"status": {"approve": "done", "send_back": "in_progress"}.get(final, "in_review"),
-                "with_ceo": final == "ask_ceo", "review": {"by": caller.agent, "decision": final, "comment": comment},
+                "with_ceo": final == "ask_ceo", "review": {"by": caller.agent, "agent": row["agent"], "decision": final, "comment": comment},
                 "news": [entry for entry in news if entry[0]]}
 
     row = _change_task(caller, task, decide)
@@ -327,8 +354,8 @@ def review_task(caller: Caller, task: int, decision: Literal["approve", "send_ba
 
 
 def list_tasks(caller: Caller, project: str | None = None) -> dict:
-    """List the tasks of a project in their order, with their status, last note and reviews. Everybody but the CEO sees
-    only its own project and can leave `project` out. The CEO gives the short name from list_projects, or leaves it out to see
+    """List the tasks of a project in their order, with their status, last note and reviews. An employee sees only its
+    own tasks. Everybody but the CEO sees only its own project and can leave `project` out. The CEO gives the short name from list_projects, or leaves it out to see
     the tasks of every project."""
     wanted = project or caller.scope
     if wanted is not None:
@@ -339,12 +366,276 @@ def list_tasks(caller: Caller, project: str | None = None) -> dict:
          "reviews": [{name: review[name] for name in ("by", "decision", "comment")} for review in row["reviews"]],
          "sent_back": row["sent_back"], "waits_for_ceo": row["with_ceo"] and row["status"] == "in_review",
          "waits_for_request": row["request"] if row["status"] == "waiting" else None}
-        for row in store.list_tasks(caller.database, wanted)]}
+        for row in store.list_tasks(caller.database, wanted) if caller.role not in MODES or row["agent"] == caller.agent]}
 
 
 def _chat(caller: Caller) -> str:
     """The chat the owner can open. That of a subagent is gone when its work is done."""
     return "" if caller.subagent else caller.session_id
+
+
+# --- employees ---
+
+
+Mode = Literal["reader", "worker", "extended"]
+Extra = Literal["none", "send_messages", "read_vault_entry", "read_project"]
+
+
+def request_employee(caller: Caller, job: str, reason: str) -> dict:
+    """Ask the CEO for an employee who does tasks of your project. The CEO decides who is hired and what the employee
+    may access. You hear about it as news. Call list_employees first: maybe somebody already fits.
+
+    job: what the employee does, in one to three sentences.
+    reason: why the project needs this employee, and what it has to read, write or look up on the web for it."""
+    job, reason = " ".join(job.split()), " ".join(reason.split())
+    if not job or not reason or max(len(job), len(reason)) > TASK_TEXT_LIMIT:
+        raise Refused(f"Give the job and the reason, each with at most {TASK_TEXT_LIMIT} characters.")
+    found = _find_project(caller, caller.scope)
+    ceo = next((row["agent"] for row in store.list_agents(caller.database) if row["role"] == CEO), None)
+    if ceo is None:
+        raise Refused("There is no CEO who could hire somebody. Tell the owner with ask_owner.")
+    store.tell(caller.database, ceo, caller.scope, f"The Project Manager of the project {caller.scope} "
+               f"({found['name']}) needs an employee. The job: {job} The reason: {reason} Decide it: call list_employees "
+               "for the project, then hire_employee with the lowest mode that is enough.")
+    caller.announce("requests.changed", {})
+    return {"ok": True, "next": "The CEO decides about it. You hear about it as news. Go on with what does not need the "
+                                "employee, or end your turn."}
+
+
+def hire_employee(caller: Caller, project: str, name: str, job: str, mode: Mode, extra: Extra = "none",
+                  extra_target: str = "") -> dict:
+    """Hire an employee for one project. It reports to the Project Manager there, who hears about it and gives it tasks.
+    It takes one or two minutes. Reader and Worker start at once, you decide them alone. Extended first goes to the owner
+    as a request. After the approval, call it again with exactly the same values.
+
+    project: the short name from list_projects.
+    name: a short name for the employee, for example "Researcher".
+    job: what the employee does, in one to three sentences. It gets this text as its job.
+    mode: "reader" reads the project folder and its tasks. "worker" also writes in the folder, searches the web, reads
+    pages and makes documents (Markdown, HTML) and spreadsheets (CSV). "extended" is a worker with one extra. Take the
+    lowest that is enough. Nobody can run code.
+    extra: only for "extended": "send_messages" to people outside the company, "read_vault_entry" for one entry of the
+    vault, or "read_project" for the folder of another project.
+    extra_target: what the extra is for: the name of the connected service as in its tool names (mcp__NAME__...), the
+    entry (op://vault/item/field for 1Password, the id of the secret for Bitwarden), or the short name of the other
+    project."""
+    if caller.subagent:
+        raise Refused("A subagent cannot hire anybody. Do it yourself.")
+    if not store.vault(caller.database)["connected"]:
+        raise Refused(NO_VAULT)
+    found = _find_project(caller, project)
+    name, job = " ".join(name.split()), " ".join(job.split())
+    if not name or not name.isprintable() or len(name) > NAME_LIMIT or not job or len(job) > TASK_TEXT_LIMIT:
+        raise Refused(f"Give a name of at most {NAME_LIMIT} and a job of at most {TASK_TEXT_LIMIT} characters.")
+    extra, extra_target = _check_extra(caller, project, mode, extra, extra_target)
+    _clean_up_hires(caller, project)
+    here = store.list_employees(caller.database, project)
+    if any(row["name"].casefold() == name.casefold() for row in here):
+        raise Refused(f"This project already has an employee named {name}.")
+    if len(here) >= found["max_employees"]:
+        raise Refused(f"This project already has {len(here)} employees, and the owner allows at most "
+                      f"{found['max_employees']}. Release one that is not needed any more, or give the work to the "
+                      "employees that are there.")
+    request = None
+    if mode == EXTENDED:
+        wanted = {"project": project, "agent": None, "name": name, "job": job, "extra": extra, "target": extra_target}
+        request = store.approved_hire(caller.database, wanted)
+        if request is None:
+            return _ask_for_extended(caller, found, wanted, f'Hire "{name}" for {found["name"]} with an extra?')
+    return _hire(caller, found, name, job, mode, extra, extra_target, request)
+
+
+def _hire(caller: Caller, found: dict, name: str, job: str, mode: str, extra: str | None, target: str | None,
+          request: int | None) -> dict:
+    project, role = found["project"], roles.BUILT_IN[mode]
+    folder, off = projects.folder(caller.home, project), roles.toolsets_off(role)
+    known = {row["agent"] for row in store.list_agents(caller.database)}
+    # Hermes allows 64 characters, and a second one with the same name gets a number.
+    agent = projects.free_name(f"emp-{project}-{projects.short_name(name)}"[:58].strip("-"),
+                               lambda one: one in known or projects.agent_home(caller.home, one).exists())
+    soul = roles.text(mode, role, folder, found["name"], name, job, roles.extra_in_words(extra, target))
+    try:
+        # On record first, so its limits hold from its first moment on.
+        store.begin_hire(caller.database, agent, project, mode, roles.version(soul, off), name, job, extra, target,
+                         "owner" if request else "CEO")
+    except (LookupError, sqlite3.IntegrityError) as error:
+        raise Refused(str(error) if isinstance(error, LookupError) else "This employee is just being hired.") from error
+    caller.announce("projects.changed", {"project": project})
+    try:
+        staff.create(caller.home, agent, f"{name}, employee of {found['name']}", soul, off, folder)
+        if not store.finish_hire(caller.database, agent, request):
+            raise staff.Failed("The project was deleted in the meantime.")
+    except (staff.Failed, OSError) as error:
+        _undo_hire(caller, agent)
+        raise Refused(f"Nobody was hired: {error} Try it once more. If it fails again, tell the owner.") from error
+    finally:
+        caller.announce("projects.changed", {"project": project})
+    caller.announce("requests.changed", {})
+    return {"employee": agent, "name": name, "mode": mode, "next": "The Project Manager hears about it and gives the "
+            "employee its tasks. You have nothing more to do."}
+
+
+def _undo_hire(caller: Caller, agent: str) -> None:
+    try:
+        staff.remove(caller.home, agent)
+    except staff.Failed:
+        # Its record stays, and with it the limits. The next hire for the project tries again.
+        logger.warning("pm-hub: %s could not be removed after a hire that failed", agent, exc_info=True)
+        return
+    store.undo_hire(caller.database, agent)
+
+
+def _clean_up_hires(caller: Caller, project: str) -> None:
+    """Remove what a hire left behind that Hermes was stopped in."""
+    for row in store.list_employees(caller.database, project):
+        if row["hired_at"] is None and time.time() * 1000 - row["started_at"] > HIRE_LATE_MS:
+            _undo_hire(caller, row["agent"])
+
+
+def _check_extra(caller: Caller, project: str, mode: str, extra: str, target: str) -> tuple[str | None, str | None]:
+    target = target.strip()
+    if mode != EXTENDED:
+        if extra != "none" or target:
+            raise Refused("Only the mode extended has an extra.")
+        return None, None
+    if extra == "none" or not target:
+        raise Refused("The mode extended needs exactly one extra and what it is for. Without one, use worker.")
+    if extra == "send_messages" and ("__" in target or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,59}", target)):
+        raise Refused("Name one connected service, exactly as in the names of its tools: mcp__NAME__...")
+    if extra == "read_vault_entry":
+        provider = store.vault(caller.database)["provider"]
+        if provider is None or not staff.is_entry(provider, target):
+            raise Refused("Name one entry of the connected vault: op://vault/item/field for 1Password, or the id of the "
+                          "secret for Bitwarden. Ask the owner for it. Never ask for the value.")
+    if extra == "read_project" and (target == project or not store.list_projects(caller.database, only=target)):
+        raise Refused("Give the short name of another project from list_projects.")
+    return extra, target
+
+
+def _ask_for_extended(caller: Caller, found: dict, wanted: dict, subject: str) -> dict:
+    words = roles.extra_in_words(wanted["extra"], wanted["target"])
+    more = {
+        "send_messages": "You still confirm each use of the service, because it can do more than send. It has to be connected "
+                         "for this agent in Hermes.",
+        "read_vault_entry": "The value is shown to the agent. So it reaches the model's provider and stays in the agent's chat.",
+        "read_project": "It can read every file there and change none.",
+    }[wanted["extra"]]
+    body = (f"Project: {found['name']}\nEmployee: {wanted['name']}\nJob: {wanted['job']}\n\nThe extra: {words}.\n{more}\n\n"
+            "Besides that it may do what every Worker may: read and write in the project folder, search the web and read "
+            "pages. No shell and no code.")
+    return _send_to_owner(dataclasses.replace(caller, project=found["project"]), "approval", "normal", subject, body,
+                          "employee", wanted)
+
+
+def _find_employee(caller: Caller, wanted: str) -> dict:
+    """An employee by the name of its agent, or by its own name when only one has it. Only of projects the caller may
+    see."""
+    found = [row for row in store.list_employees(caller.database, caller.scope) if row["hired_at"] is not None]
+    match = [row for row in found if row["agent"] == wanted] or [
+        row for row in found if row["name"].casefold() == wanted.strip().casefold()]
+    if len(match) != 1:
+        raise Refused(f"There is no employee '{wanted}'. Call list_employees." if not match else
+                      f"Several employees are called {wanted}. Use one of: {', '.join(row['agent'] for row in match)}.")
+    return match[0]
+
+
+def change_mode(caller: Caller, employee: str, mode: Mode, extra: Extra = "none", extra_target: str = "") -> dict:
+    """Change what an employee may access. Reader and Worker count at once. Extended, or another extra, counts only after
+    the owner approved it in Company · Inbox.
+
+    employee: from list_employees. The other fields are the same as in hire_employee."""
+    row = _find_employee(caller, employee)
+    found = _find_project(caller, row["project"])
+    if found["archived_at"] is not None:
+        raise Refused("This project is archived, so it can only be read. The owner can reopen it.")
+    extra, target = _check_extra(caller, row["project"], mode, extra, extra_target)
+    if (row["mode"], row["extra"], row["target"]) == (mode, extra, target):
+        raise Refused(f"{row['name']} already has this mode.")
+    if mode == EXTENDED:
+        return _ask_for_extended(caller, found, {
+            "project": row["project"], "agent": row["agent"], "name": row["name"], "job": row["job"], "extra": extra,
+            "target": target}, f'Give "{row["name"]}" of {found["name"]} an extra?')
+    if not store.set_mode(caller.database, row["agent"], mode):
+        raise Refused("This employee was released in the meantime.")
+    caller.announce("projects.changed", {"project": row["project"]})
+    return {"employee": row["agent"], "mode": mode, "next": "It counts from the employee's next step on."}
+
+
+def release_employee(caller: Caller, employee: str) -> dict:
+    """End the work of an employee on its project, for good. From this moment it can read and do nothing there. Its open
+    tasks go back to To do, and the Project Manager hears about it.
+
+    employee: from list_employees."""
+    row = _find_employee(caller, employee)
+    tasks = store.release_employee(caller.database, row["agent"])
+    if tasks is None:
+        raise Refused("This employee was already released.")
+    caller.announce("projects.changed", {"project": row["project"]})
+    caller.announce("requests.changed", {})
+    return {"released": row["agent"], "tasks_open_again": tasks}
+
+
+def list_employees(caller: Caller, project: str | None = None) -> dict:
+    """List the employees of a project: name, job, access mode, extra, who approved it and how many tasks are open. A
+    Project Manager sees those of its own project and can leave `project` out. The CEO gives the short name from
+    list_projects, or leaves it out to see all."""
+    wanted = project or caller.scope
+    if wanted is not None:
+        _find_project(caller, wanted)
+    limits = {row["project"]: {"employees": row["max_employees"], "working_at_once": row["max_working"]}
+              for row in store.list_projects(caller.database, only=wanted)}
+    return {"employees": [
+        {"employee": row["agent"], **{key: row[key] for key in ("project", "name", "job", "mode", "approved_by", "open_tasks")},
+         "extra": roles.extra_in_words(row["extra"], row["target"]) or None, "ready": row["hired_at"] is not None}
+        for row in store.list_employees(caller.database, wanted)], "limits": limits}
+
+
+def assign_task(caller: Caller, task: int, employee: str, note: str = "") -> dict:
+    """Give a task to an employee of your project. The employee starts by itself and hands the task in for your review.
+    Also use it to answer an employee's question, or to start one again that stopped: the same task and employee, and
+    what you have to say as the note.
+
+    task: the number from create_task or list_tasks.
+    employee: from list_employees.
+    note: what the employee has to know besides the description of the task."""
+    note, person = note.strip(), _find_employee(caller, employee)
+    if len(note) > TASK_TEXT_LIMIT:
+        raise Refused(f"The note can have at most {TASK_TEXT_LIMIT} characters.")
+
+    def decide(row: dict) -> dict:
+        if row["status"] == "done":
+            raise Refused("This task is done. Create a new one with create_task.")
+        if row["status"] == "in_review" or row["with_ceo"]:
+            raise Refused("This task is in review. Decide about it first, with review_task.")
+        if row["status"] == "waiting":
+            raise Refused("This task waits for the owner's answer.")
+        same = row["agent"] == person["agent"]
+        said = f" Your Project Manager says: {note}" if note else ""
+        news = [(person["agent"], "", f'Task {task} "{row["title"]}" is yours. What to do: {row["description"]}{said}', True)]
+        if not same and any(row["agent"] == other["agent"] for other in store.list_employees(caller.database, caller.scope)):
+            news.append((row["agent"], "", f'Task {task} "{row["title"]}" is not yours any more. Stop working on it.', False))
+        return {"agent": person["agent"], "session_id": row["session_id"] if same else "",
+                "status": row["status"] if same else "todo", "news": news,
+                "note": {"status": row["status"], "note": note or f"Given to {person['name']}."}}
+
+    row = _change_task(caller, task, decide)
+    caller.announce("requests.changed", {})
+    return {"task": row["id"], "employee": person["agent"], "status": row["status"],
+            "next": "You hear about it when it is ready for your review. When nothing is left for you to do right now, end "
+                    "your turn and say that you wait for your employees."}
+
+
+def read_vault_entry(caller: Caller) -> dict:
+    """Read the one entry of the vault that the owner approved for you. Use the value only for your task. Never write it
+    into a file, a note or a message."""
+    found = store.find_employee(caller.database, caller.agent)
+    if not found or found["extra"] != "read_vault_entry":
+        raise Refused("You have no entry of the vault. If your task needs one, ask your Project Manager.")
+    try:
+        value = staff.read_entry(caller.home, store.vault(caller.database)["provider"], found["target"], caller.secret)
+    except staff.Failed as error:
+        raise Refused(str(error)) from error
+    return {"entry": found["target"], "value": value}
 
 
 def list_roles(caller: Caller) -> dict:
@@ -515,6 +806,7 @@ class Entry:
     needs_owner: bool = False
     changes: bool = False  # refused for an archived project
     grantable: bool = False  # the CEO can propose a role that has it
+    secret: bool = False  # its result is not logged
 
     @property
     def name(self) -> str:
@@ -537,9 +829,17 @@ TOOLS = (
           needs_owner=True, changes=True),
     Entry(report_status, "Report where your project stands", roles=frozenset({PROJECT_MANAGER}), changes=True),
     Entry(create_task, "Add a task to your project's board", roles=frozenset({PROJECT_MANAGER}), changes=True),
-    Entry(update_task, "Move a task you do on the board", roles=frozenset({PROJECT_MANAGER}), changes=True, grantable=True),
+    Entry(update_task, "Move a task you do on the board", roles=frozenset({PROJECT_MANAGER, *MODES}), changes=True, grantable=True),
     Entry(review_task, "Decide about a task that is in review", roles=frozenset({CEO, PROJECT_MANAGER}), changes=True),
-    Entry(list_tasks, "List the tasks of a project", roles=frozenset({CEO, PROJECT_MANAGER}), grantable=True),
+    Entry(list_tasks, "List the tasks of a project", roles=frozenset({CEO, PROJECT_MANAGER, *MODES}), grantable=True),
+    Entry(request_employee, "Ask the CEO for an employee for your project", roles=frozenset({PROJECT_MANAGER}), changes=True),
+    Entry(hire_employee, "Hire an employee for a project", roles=frozenset({CEO}), changes=True),
+    Entry(change_mode, "Change what an employee may access", roles=frozenset({CEO}), changes=True),
+    Entry(release_employee, "End the work of an employee", roles=frozenset({CEO})),
+    Entry(list_employees, "List the employees of a project", roles=frozenset({CEO, PROJECT_MANAGER})),
+    Entry(assign_task, "Give a task to an employee of your project", roles=frozenset({PROJECT_MANAGER}), changes=True),
+    Entry(read_vault_entry, "Read the one entry of the vault the owner approved for you", roles=frozenset({EXTENDED}),
+          secret=True),
     Entry(submit_result, "Hand in the finished work of your project", roles=frozenset({PROJECT_MANAGER}),
           needs_owner=True, changes=True),
     Entry(ask_owner, "Ask the owner for an approval or an answer, before doing what you may not decide alone",
@@ -569,7 +869,8 @@ def _guarded(entry: Entry) -> Callable[..., object]:
         member = store.find_agent(database, services.profile) or {"role": None, "project": None}
         caller = Caller(services.profile, member["role"], member["project"], ctx.session_id, database,
                         lambda event, payload: services.events.emit(event, payload),
-                        subagent=ctx.session.in_delegated_child(), home=projects.root(services.profile_home))
+                        subagent=ctx.session.in_delegated_child(), home=projects.root(services.profile_home),
+                        secret=lambda name: services.secrets.get(name))
         # Logged before anything runs: a call that cannot be logged does not happen.
         call = store.start_call(database, caller.agent, caller.role, caller.project, caller.session_id,
                                 entry.name, json.dumps(arguments, default=str))
@@ -582,7 +883,7 @@ def _guarded(entry: Entry) -> Callable[..., object]:
         except Exception as error:
             store.finish_call(database, call, "failed", f"{type(error).__name__}: {error}")
             raise
-        store.finish_call(database, call, "ok", json.dumps(result, default=str))
+        store.finish_call(database, call, "ok", "(not logged)" if entry.secret else json.dumps(result, default=str))
         return result
 
     inputs = list(signature(entry.handler).parameters.values())[1:]
@@ -600,6 +901,12 @@ def _check(entry: Entry, caller: Caller, arguments: dict) -> None:
         if caller.role is None:
             raise Refused(f"{entry.name} is only for agents with a role in Pm-ai-hub, and you have none. "
                           "Do not try again. Tell the user that the owner has to give you a role first.")
+        if caller.role == roles.RELEASED:
+            raise Refused("Your work on this project has ended, so you cannot use tools any more. End your turn.")
+        if caller.role in MODES:
+            raise Refused(f"You are an employee, so you cannot use {entry.name}. Do not try again. If you need something, ask "
+                          "your Project Manager: update_task with status in_progress, your question as the note, and "
+                          "question set to true.")
         allowed = " or ".join(role["name"] for key, role in roles.BUILT_IN.items() if entry.allows(key))
         raise Refused(f"{entry.name} is only for the {allowed}. You are the {mine['name'] if mine else caller.role}. "
                       "Do not try again. Continue with the tools of your role.")

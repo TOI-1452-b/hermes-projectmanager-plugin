@@ -11,7 +11,7 @@ from hermes_sdk import HookContext, Plugin, Services, turn
 from hermes_sdk.hooks import AddContext, TurnEnded, TurnInput
 from hermes_sdk.surface import PromptSession
 
-from .dashboard import store
+from .dashboard import roles, store
 
 logger = logging.getLogger(__name__)
 
@@ -20,18 +20,26 @@ may not decide alone (spending money, publishing or sending something outside, d
 changing scope or a deadline), ask with the tool ask_owner and wait. Also use it for a question only the \
 owner can answer. Only a clear yes from the owner is an approval. A denial is final for that request."""
 
+_EMPLOYEE_RULE = """You are an employee in Pm-ai-hub and report to the Project Manager of your project. Nothing leaves \
+the company, and you decide nothing about money, access, scope or a deadline. When something is missing, ask your \
+Project Manager: update_task with your question as the note and question set to true."""
+
 
 def register(plugin: Plugin) -> None:
     plugin.on(turn.before_start)(turn_starts)
     plugin.on(turn.before_start)(tell_news)
     plugin.on(turn.end)(turn_ends)
+    plugin.on(turn.end)(employee_stops)
     plugin.system_prompt_section("ask-owner", rule_about_asking)
 
 
 def rule_about_asking(session: PromptSession, services: Services) -> str:
     """Only for agents with a role. Every other agent's prompt stays as it is."""
     path = store.database(services.profile_home)
-    return _RULE if path.exists() and store.find_agent(path, services.profile) else ""
+    member = path.exists() and store.find_agent(path, services.profile)
+    if not member or member["role"] == roles.RELEASED:
+        return ""
+    return _EMPLOYEE_RULE if member["role"] in roles.MODES else _RULE
 
 
 def turn_starts(ctx: HookContext, event: TurnInput) -> AddContext | None:
@@ -100,6 +108,15 @@ def turn_ends(ctx: HookContext, event: TurnEnded) -> None:
     path = store.database(ctx.services.profile_home)
     closed = [r for r in _requests_here(ctx, event.session_id) if store.close_request(path, r["id"])]
     if closed:
+        _announce(ctx)
+
+
+def employee_stops(ctx: HookContext, event: TurnEnded) -> None:
+    """Hermes keeps only a Project Manager working. So when an employee stops too early, its manager has to know."""
+    path = store.database(ctx.services.profile_home)
+    if not event.session_id or ctx.session.in_delegated_child() or ctx.session.fork_origin or not path.exists():
+        return
+    if store.employee_stopped(path, ctx.services.profile):
         _announce(ctx)
 
 

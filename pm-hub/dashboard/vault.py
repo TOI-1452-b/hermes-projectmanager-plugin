@@ -1,7 +1,8 @@
 """Is a vault connected in Hermes? The page runs Hermes' own two commands, ``hermes secrets <vault> status`` and
 ``sync`` (a test read that changes nothing), and this file reads what they printed.
 
-The plugin never sees the token: neither command prints it, and neither prints a secret's value.
+Nothing here sees the token: neither command prints it, and neither prints a secret's value. Only ``staff.py`` hands it
+on, when an employee reads the entry the owner approved.
 """
 
 import platform
@@ -19,18 +20,18 @@ _DETAIL_LIMIT = 400
 def judge(provider: str, status: str, code: int, sync: str) -> dict:
     """The checklist: ``installed``, ``connected`` and ``read``, and what the last command said when it failed."""
     if provider == "onepassword":
-        installed = not _value(status, "op binary").startswith("not found")
-        signed_in = _value(status, "Token in env").startswith("yes") or "Active op session" in status
+        installed = not value(status, "op binary").startswith("not found")
+        signed_in = value(status, "Token in env").startswith("yes") or "Active op session" in status
         # Hermes ends with 0 also when nothing could be read. Only a row "would export" was really read.
         read = code == 0 and any(re.search(r"\bwould\b", line) for line in sync.splitlines() if _in_table(line))
     else:
-        installed = not _value(status, "bws binary").startswith("not installed")
-        signed_in = _value(status, "Token validation").startswith("passed")
+        installed = not value(status, "bws binary").startswith("not installed")
+        signed_in = value(status, "Token validation").startswith("passed")
         read = code == 0
-    connected = _value(status, "Enabled").startswith("yes") and signed_in
+    connected = value(status, "Enabled").startswith("yes") and signed_in
     if read:
         return {"installed": True, "connected": True, "read": True, "detail": ""}
-    return {"installed": installed and bool(_value(status, "Enabled")), "connected": connected, "read": False,
+    return {"installed": installed and bool(value(status, "Enabled")), "connected": connected, "read": False,
             "detail": _said(sync)}
 
 
@@ -38,7 +39,7 @@ def _in_table(line: str) -> bool:
     return line.lstrip().startswith(("│", "|"))
 
 
-def _value(status: str, label: str) -> str:
+def value(status: str, label: str) -> str:
     """One value from the status panel, or an empty text when the panel is not there."""
     found = re.search(rf"^\s*[│|]\s+{re.escape(label)}\s{{2,}}(\S.*?)\s*[│|]\s*$", status, re.MULTILINE)
     return found[1] if found else ""

@@ -26,6 +26,9 @@ _FILE_TOOLS = {
 }
 _ONLINE = ("http://", "https://", "data:")
 _LEAVES_THE_COMPANY = ("mcp__", "connectors__")
+# What an access mode may not use of the tools that roles may use. Nobody is there to answer ``clarify``.
+_NOT_FOR = {"reader": {"clarify", "web_search", "web_extract", "write_file", "patch"}, "worker": {"clarify"},
+            roles.EXTENDED: {"clarify"}}
 
 
 class Stop(Exception):
@@ -55,9 +58,15 @@ def _member(ctx: HookContext) -> dict | None:
 def _reach(ctx: HookContext, member: dict) -> roles.Reach:
     path = store.database(ctx.services.profile_home)
     role = roles.find(member["role"], store.list_roles(path))
+    grants = store.list_grants(path, member["agent"])
+    if member["role"] == roles.EXTENDED:
+        hired = store.find_employee(path, member["agent"]) or {}
+        if hired.get("extra") == "read_project":
+            others = Path(os.path.realpath(roles.company(projects.root(ctx.services.profile_home)) / "projects"))
+            grants.append({"folder": str(others / hired["target"]), "mode": "read"})
     # Read on every call, so a grant or a revoke counts from the next one.
     reach = role and roles.reach(member["role"], role, projects.root(ctx.services.profile_home), member["project"],
-                                 store.list_grants(path, member["agent"]))
+                                 grants)
     if not reach:
         raise Stop("Your role in Pm-ai-hub is not set up completely, so you cannot use tools. Tell the user.")
     return reach
@@ -86,15 +95,23 @@ def full_path(ctx: HookContext, event: ToolProposed) -> ModifyArgs | None:
 
 
 def _check(ctx: HookContext, member: dict, name: str, args: Mapping, own_tools: frozenset[str]) -> RequestApproval | None:
+    if member["role"] == roles.RELEASED:
+        raise Stop("Your work on this project has ended, so you cannot use tools any more. End your turn.")
     if name in own_tools:
         return None  # These have a check of their own, in ``registry.py``.
+    employee = member["role"] in roles.MODES
     if name.startswith(_LEAVES_THE_COMPANY):
+        if employee:
+            _check_service(ctx, member, name)
         # A key of its own per call: "always" must not cover the next one.
         return RequestApproval(f"{ctx.services.profile} wants to use a connected service. This can leave the company.",
                                rule_key=f"pm-hub:{name}:{time.time_ns()}")
     if name not in roles.HERMES_TOOLS:
         raise Stop(f"Your role in Pm-ai-hub may not use {name}. Do not look for a way around it. Work with your "
-                   "other tools, or tell the owner with ask_owner what you cannot do.")
+                   f"other tools, or {_whom_to_tell(member)} what you cannot do.")
+    if employee and name in _NOT_FOR[member["role"]]:
+        raise Stop(f"Your access mode does not include {name}. Do not look for a way around it. If you need it, "
+                   f"{_whom_to_tell(member)}.")
     if name in _FILE_TOOLS:
         _check_file(ctx, member, name, args)
     elif name == "vision_analyze":
@@ -104,6 +121,21 @@ def _check(ctx: HookContext, member: dict, name: str, args: Mapping, own_tools: 
     elif name == "session_search":
         _check_chats(ctx, args)
     return None
+
+
+def _whom_to_tell(member: dict) -> str:
+    if member["role"] in roles.MODES:
+        return "ask your Project Manager with update_task and question set to true"
+    return "tell the owner with ask_owner"
+
+
+def _check_service(ctx: HookContext, member: dict, name: str) -> None:
+    """Only the one service the owner approved. Each call still needs a yes, because a service can do more than send."""
+    hired = store.find_employee(store.database(ctx.services.profile_home), member["agent"]) or {}
+    service = name.split("__")[1].casefold() if name.count("__") >= 2 else ""
+    if member["role"] != roles.EXTENDED or hired.get("extra") != "send_messages" or service != hired["target"].casefold():
+        raise Stop(f"You may not use {name}. Nothing leaves the company without the owner. If the task needs it, "
+                   f"{_whom_to_tell(member)}.")
 
 
 def _check_file(ctx: HookContext, member: dict, name: str, args: Mapping) -> None:
@@ -126,6 +158,9 @@ def _inside(ctx: HookContext, member: dict, given: object) -> Path:
     if not isinstance(given, str) or "\0" in given or not os.path.isabs(given) or os.path.realpath(given) != given:
         raise Stop(f"Give a path inside your folder, {reach.base}.")
     path = Path(given)
+    if not reach.area(path) and member["role"] in roles.MODES:
+        raise Stop(f"{given} is outside your folder, {reach.base}. Do not look for a way around it. If you need it, "
+                   f"{_whom_to_tell(member)}.")
     if not reach.area(path):
         ask = "request_access" if member["role"] == roles.PROJECT_MANAGER else "ask_owner"
         raise Stop(f"{given} is outside your folder, {reach.base}, and the owner has not opened it for you. Do not look "
@@ -136,6 +171,9 @@ def _inside(ctx: HookContext, member: dict, given: object) -> Path:
 def _check_write(ctx: HookContext, member: dict, path: Path) -> None:
     reach = _reach(ctx, member)
     area = reach.area(path, write=True)
+    if area is None and member["role"] in roles.MODES:
+        raise Stop("Your access mode only lets you read here. Do not look for a way around it. Put your result into the "
+                   "note of the task.")
     if area is None and reach.write and not reach.sealed:
         raise Stop("You may only read this folder. If you have to change something in it, ask the owner with "
                    "request_access and the mode read-write.")
@@ -157,6 +195,8 @@ def _check_write(ctx: HookContext, member: dict, path: Path) -> None:
 def _check_image(ctx: HookContext, member: dict, source: object) -> None:
     if not (isinstance(source, str) and source.startswith(_ONLINE)):
         _inside(ctx, member, source)
+    elif "web_extract" in _NOT_FOR.get(member["role"], ()) and not source.startswith("data:"):
+        raise Stop("Your access mode does not include the web, so you can only look at images in your folder.")
 
 
 def _check_images_of_subagents(ctx: HookContext, member: dict, args: Mapping) -> None:

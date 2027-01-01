@@ -1,9 +1,10 @@
 # Pm-ai-hub
 
-Project management for [Hermes Agent](https://github.com/NousResearch/hermes-agent). You tell a CEO agent what you want to achieve. It proposes a project, a Project Manager agent does the work, and you decide what happens in one inbox.
+Project management for [Hermes Agent](https://github.com/NousResearch/hermes-agent). You tell a CEO agent what you want to achieve. It proposes a project, a Project Manager agent runs it and gets employees when it needs them, and you decide what happens in one inbox.
 
 - **You stay in charge.** A project, a plan and a finished result each need your approval.
 - **Every project has its own folder.** A Project Manager reaches only that folder, unless you open another one.
+- **You are asked rarely.** The CEO hires employees by itself. You hear about the plan, the result, and an employee that needs special access.
 - **Work goes on by itself.** After you approve a plan, the Project Manager works turn by turn and asks when it needs you.
 
 The plugin is called `pm-hub` in Hermes. It needs Hermes 1.1.1 or newer and has no dependencies of its own.
@@ -53,11 +54,28 @@ Never type a password or token into a chat. The vault window shows where it belo
 
 These limits are checked before every tool call, also in subagents. Agents without a Pm-ai-hub role are not touched.
 
+## Employees
+
+When a project needs more hands, the Project Manager asks the CEO, and the CEO hires. From then on the Project Manager hands out the tasks and reviews them. Each employee belongs to one project and has one of three access modes:
+
+| Mode | May do | Who decides |
+|---|---|---|
+| **Reader** | Read the project folder and its own tasks | The CEO |
+| **Worker** | Also write in the folder, search the web, read pages, make documents and spreadsheets | The CEO |
+| **Extended** | Also exactly one extra: send messages with one connected service, read one entry of the vault, or read the folder of another project | You, in the inbox |
+
+Nobody has a shell or can run code. Employees cannot ask you anything: their questions go to the Project Manager.
+
+You see the employees on the project page, and there you set how many a project may have (5) and how many work at the same time (3).
+
+- **Employees need an open Hermes window to start a task.** With the browser closed, a running turn ends normally, and the next one waits.
+- **A value from the vault is shown to the agent.** So it reaches your model provider and stays in that agent's chat.
+
 ## Good to know
 
 - **Long work needs an open Hermes window after a restart.** Work goes on with the browser closed, but if Hermes itself restarts, it waits until somebody opens Hermes again.
-- **Text files only.** Project Managers write Markdown, HTML, CSV and similar, not PDF, Word or Excel.
-- **The vault belongs to the default agent.** Project Managers cannot use it yet.
+- **Text files only.** Project Managers and employees write Markdown, HTML, CSV and similar, not PDF, Word or Excel.
+- **The vault belongs to the default agent.** Project Managers cannot use it. An employee can read one entry when you approve it.
 - **Keep approvals switched on in Hermes.** Without them, calls to connected services run without asking you.
 - **A denial is an instruction, not a lock.** The folder limits are enforced, but a "no" to a question relies on the agent following it.
 
@@ -95,6 +113,7 @@ Your data stays in the Hermes home, outside the plugin's own folder: the project
 |---|---|
 | `pm-hub/registry.py` | The tools the agents can call |
 | `pm-hub/wall.py` | The limits around each role |
+| `pm-hub/staff.py` | Creating the agent of an employee, reading one entry of the vault |
 | `pm-hub/roles/`, `pm-hub/skills/` | Role texts, role settings and playbooks |
 | `pm-hub/dashboard/` | The server part: routes, storage, projects, vault |
 | `pm-hub/desktop/plugin.js` | The pages, in plain JavaScript without a build step |

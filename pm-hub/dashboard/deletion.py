@@ -172,7 +172,7 @@ def _is_there(home: Path) -> bool:
     return os.path.lexists(home) and _tombstone(home) != "deleted"
 
 
-def _is_working(home: Path) -> bool:
+def is_working(home: Path) -> bool:
     # Hermes holds a lease for every running turn, on every channel, and renews it every minute.
     return bool(_ask(home, "SELECT 1 FROM session_turn_leases WHERE expires_at > ? LIMIT 1", time.time()))
 
@@ -284,7 +284,7 @@ def _facts(home: Path, agent: str) -> dict:
         return {"chats": 0, "jobs": 0, "channels": [], "working": False}
     own = home / "profiles" / agent
     [[chats]] = _ask(own, "SELECT count(*) FROM sessions WHERE parent_session_id IS NULL") or [[0]]
-    return {"chats": chats, "jobs": len(_jobs(own)), "channels": _channels(home, agent), "working": _is_working(own)}
+    return {"chats": chats, "jobs": len(_jobs(own)), "channels": _channels(home, agent), "working": is_working(own)}
 
 
 # --- the deletion ----------------------------------------------------------------------------------
@@ -407,7 +407,7 @@ def _advance(store, path, home, project, name, shown, did, error) -> dict:
 
 def _nobody_works(home: Path, agents: list[str]) -> None:
     for agent in agents:
-        if not _half_gone(home, agent) and _is_working(home / "profiles" / agent):
+        if not _half_gone(home, agent) and is_working(home / "profiles" / agent):
             raise Refused(f"The agent {agent} is working right now. Stop it in its chat, or wait until it is done, and "
                           "try again. After a crash of Hermes this can take five minutes.")
 

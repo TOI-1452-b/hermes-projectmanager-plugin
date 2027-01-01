@@ -394,7 +394,7 @@ test('a project line shows name, manager, report, open requests and status, belo
   const { projects } = load()
   const page = projects({ projects: [project(), project({ project: 'old', name: 'Old', archived_at: 1 })] })
   assert.deepEqual(all(page, node => node.type === 'th').map(node => node.props['aria-label']),
-    ['Project', 'Project Manager', 'Latest report', 'Open requests', 'Updated', 'Status'])
+    ['Project', 'Project Manager', 'Employees', 'Latest report', 'Open requests', 'Updated', 'Status'])
   const lines = rowsOf(page).map(line => JSON.stringify(line))
   assert.equal(lines.length, 1)
   assert.match(lines[0], /Alpha.*pm-alpha.*Half done.*warn.*2.*5m ago.*Working/)
@@ -1080,6 +1080,80 @@ test('an agent that has to act on a review is started once, and again after a fa
   const sent = called.filter(([, method]) => method === 'prompt.submit')
   assert.equal(sent.length, 2)
   assert.deepEqual(sent[1][2], { session_id: 's1', profile: 'ceo', text: 'News', submission_id: 'pm-hub-news-1' })
+})
+
+test('an employee without a chat gets its first one, and only the faster window starts it', async () => {
+  const wakes = [{ agent: 'emp-a', session_id: null, first: { title: 'Ann', cwd: '/alpha' }, message: 'News', submission_id: 'n1' }]
+  for (const taken of [false, true]) {
+    const { called } = load({
+      rest: async (path, options) => {
+        if (options) called.push([path, options.body])
+        if (path === '/agents/emp-a/chat' && taken) throw new Error('409')
+        return { requests: [], projects: [], wakes }
+      },
+      call: (_, method) => (method === 'session.create' ? { stored_session_id: 's7' } : {})
+    })
+    await settled()
+    const sent = called.filter(([name, method]) => name === 'request' && method === 'prompt.submit')
+    assert.deepEqual(sent.map(([, , body]) => body), taken ? [] : [{ session_id: 's7', profile: 'emp-a', text: 'News', submission_id: 'n1' }])
+    assert.deepEqual(called.filter(([name]) => name === '/agents/emp-a/chat').map(([, body]) => body.started), taken ? [false] : [false, true])
+    wakes[0].submission_id = 'n2'
+  }
+})
+
+test('an employee with a new mode gets the text and the tools of it, once', async () => {
+  const agent = holder({ agent: 'emp-a', role: 'Worker', up_to_date: false })
+  const { called, listeners } = load({
+    rest: async (path, options) => {
+      if (options) called.push([path, options.body])
+      if (path === '/roles') return { agents: called.some(([name]) => name === '/agents/emp-a/role') ? [{ ...agent, up_to_date: true }] : [agent] }
+      return { requests: [], projects: [], new_modes: ['emp-a:v2'] }
+    },
+    call: (_, method) => (method === 'cli.exec' ? { code: 0, output: '' } : { gateway_reloaded: true })
+  })
+  for (let i = 0; i < 3; i++) {
+    await settled()
+    await listeners['plugin.pm-hub.requests.changed']({})
+  }
+  await settled()
+  const applied = called.filter(([name]) => name === '/agents/emp-a/role')
+  assert.deepEqual(applied, [['/agents/emp-a/role', { version: 'v2' }]])
+  assert.ok(called.some(([, method, body]) => method === 'cli.exec' && body.argv.includes('agent.disabled_toolsets')))
+})
+
+const ann = { agent: 'emp-a', name: 'Ann', job: 'Finds prices.', mode: 'extended', mode_name: 'Extended', approved_by: 'owner',
+  open_tasks: 2, hired_at: 1, extra: 'Read the folder of the project beta' }
+
+test('the list, the project page and the Role Hub show the employees with their mode', () => {
+  const { projects, shown } = load()
+  const rows = [project({ employees: [ann, { ...ann, agent: 'emp-b', name: 'Bob', mode_name: 'Worker', extra: '', hired_at: null }], max_employees: 5, max_working: 3 })]
+  const draw = () => projects({ projects: rows, files: [], staff_log: [
+    { id: 2, name: 'Cy', event: 'released', mode_name: '', extra: '', decided_by: 'CEO', at: 0 },
+    { id: 1, name: 'Ann', event: 'hired', mode_name: 'Extended', extra: ann.extra, decided_by: 'owner', at: 0 }] })
+  assert.match(JSON.stringify(rowsOf(draw())[0]), /Ann \(Extended\), Bob \(Worker\)/)
+  rowsOf(draw())[0].props.onClick()
+  const page = JSON.stringify(draw())
+  for (const words of [/Ann.*Extended.*2 open tasks · approved by you.*Finds prices.*Extra: Read the folder of the project beta/,
+    /Bob.*Worker.*Is being created/, /Cy released, decided by the CEO/, /Ann hired as Extended \(Read the folder.*decided by you/]) {
+    assert.match(page, words)
+  }
+  globalThis.slot = 0
+  globalThis.answer = { data: { agents: [], roles: [{ role: 'extended', name: 'Extended', access: 'A', employees: [{ name: 'Ann', project: 'Alpha' }] }] } }
+  assert.match(JSON.stringify(all(shown.get('roles').render(), node => node.type === 'li')), /Employees: Ann \(Alpha\)/)
+})
+
+test('the owner sets the limits of a project, and only numbers that make sense are saved', async () => {
+  const { called, projects } = load()
+  const draw = () => projects({ projects: [project({ employees: [], max_employees: 5, max_working: 3 })], files: [] })
+  rowsOf(draw())[0].props.onClick()
+  const inputs = () => all(draw(), node => node.type === 'Input')
+  assert.deepEqual(inputs().map(node => node.props.value), ['5', '3'])
+  assert.equal(button(draw(), 'Save').length, 0)
+  inputs()[1].props.onChange({ target: { value: '0' } })
+  assert.equal(button(draw(), 'Save')[0].props.disabled, true)
+  inputs()[1].props.onChange({ target: { value: '2' } })
+  await button(draw(), 'Save')[0].props.onClick()
+  assert.deepEqual(called.find(([name]) => name === '/projects/alpha/limits')?.[1].body, { employees: 5, working: 2 })
 })
 
 test('the board adds no entry to the sidebar', () => {
