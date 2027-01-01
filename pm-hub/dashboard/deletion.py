@@ -172,6 +172,11 @@ def _is_there(home: Path) -> bool:
     return os.path.lexists(home) and _tombstone(home) != "deleted"
 
 
+def is_agent(home: Path, agent: str) -> bool:
+    """Whether Hermes still has this agent. The default agent lives in the home itself."""
+    return agent == "default" or _is_there(home / "profiles" / agent)
+
+
 def is_working(home: Path) -> bool:
     # Hermes holds a lease for every running turn, on every channel, and renews it every minute.
     return bool(_ask(home, "SELECT 1 FROM session_turn_leases WHERE expires_at > ? LIMIT 1", time.time()))

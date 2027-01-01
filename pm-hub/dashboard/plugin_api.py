@@ -391,6 +391,8 @@ class Backend:
                 role, person = roles.find(row["role"], custom), staff.get(row["agent"])
                 if role is None or (row["role"] in roles.MODES and (person is None or person["hired_at"] is None)):
                     continue  # released, or just being created
+                if not deletion.is_agent(root, row["agent"]):
+                    continue  # The owner deleted it in Hermes. Nothing is left that could get the rules.
                 folder = projects.folder(root, row["project"]) if row["project"] else roles.company(root)
                 more = (person["name"], person["job"], roles.extra_in_words(person["extra"], person["target"])) if person else ()
                 soul, off = roles.text(row["role"], role, folder, names.get(row["project"], ""), *more), roles.toolsets_off(role)

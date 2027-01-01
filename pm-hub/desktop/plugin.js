@@ -862,7 +862,7 @@ const TABLE_CSS = `
 .pm-hub-table tbody tr:hover, .pm-hub-table tbody tr:focus-within { background: var(--ui-row-hover-background); }
 .pm-hub-table tbody tr:has([data-row]:focus-visible) { outline: 1px solid var(--ui-accent); outline-offset: -1px; }
 .pm-hub-table [data-row] { outline: none; }
-${[60, 56, 48, 36].map(rem => `@container (width < ${rem}rem) { .pm-hub-hide-${rem} { display: none; } }`).join('\n')}
+${[74, 60, 56, 48, 36].map(rem => `@container (width < ${rem}rem) { .pm-hub-hide-${rem} { display: none; } }`).join('\n')}
 `
 
 const NO_VIEW = { search: '', sort: null }
@@ -1160,7 +1160,7 @@ const PROJECT_COLUMNS = [
     id: 'employees',
     label: 'Employees',
     width: '10rem',
-    hide: 64,
+    hide: 74,
     cell: row => staffOf(row),
     title: row => staffOf(row, '\n'),
     sort: row => (row.employees || []).length
@@ -1205,6 +1205,9 @@ const PROJECT_COLUMNS = [
   }
 ]
 
+// The archived list has a button in each row, so these make room for the project's name.
+const NOT_ARCHIVED = new Set(['manager', 'employees', 'open'])
+
 /** What the list shows. No time of the last change is saved, so it is the latest one the page knows of: a report,
  *  a request and its answer, a task, the archiving or the start. */
 function projectRows(projects, requests) {
@@ -1234,7 +1237,7 @@ function ProjectList({ beside, filter, hasCeo, kept, onDelete, onFilter, onOpen,
   }
 
   return jsx(SearchTable, {
-    columns: filter === 'archived' ? [...PROJECT_COLUMNS, deleteColumn(onDelete)] : PROJECT_COLUMNS,
+    columns: filter === 'archived' ? [...PROJECT_COLUMNS.filter(({ id }) => !NOT_ARCHIVED.has(id)), deleteColumn(onDelete)] : PROJECT_COLUMNS,
     empty: jsx(EmptyState, { title: PROJECT_FILTER[filter].none, description: filter === 'all' ? first : undefined }),
     kept,
     keyOf: row => row.project,
@@ -2496,7 +2499,7 @@ async function applyRole(rest, agent) {
 }
 
 // The version of this page, the same as in plugin.yaml. After an update Hermes can keep running the old server part.
-const VERSION = '0.10.0'
+const VERSION = '0.10.1'
 
 // One slot, so each message about an update replaces the one before.
 const UPDATE_NOTICE = 'pm-hub-update'

@@ -149,6 +149,37 @@ test('empty, failed and out-of-date lists each say so', () => {
   assert.match(text({ data: { roles: [], agents: [] }, isError: true }), /may be out of date/)
 })
 
+test('every column that can hide has its rule, and the name of a project keeps its room', () => {
+  const rules = source.match(/\$\{\[([\d, ]+)\]\.map\(rem => `@container/)[1].split(', ').map(Number)
+  const hides = [...source.matchAll(/^\s*(?:\{.*)?hide: (\d+)/gm)].map(found => Number(found[1]))
+
+  assert.ok(hides.length > 5)
+  assert.deepEqual(hides.filter(rem => !rules.includes(rem)), [])
+
+  const sizes = source
+    .match(/const PROJECT_COLUMNS = \[([\s\S]*?)\n\]/)[1]
+    .split(/\n  \},?/)
+    .map(text => ({
+      id: [...text.matchAll(/^\s*id: '(\w+)'/gm)][0]?.[1],
+      hide: Number(text.match(/hide: (\d+)/)?.[1] || 0),
+      size: text.match(/width: '([\d.]+)(rem|%)'/)
+    }))
+    .filter(({ size }) => size)
+  const without = source.match(/NOT_ARCHIVED = new Set\(\[(.*?)\]\)/)[1].match(/\w+/g)
+  const archived = [...sizes.filter(({ id }) => !without.includes(id)), { hide: 0, size: source.match(/id: 'delete',[\s\S]*?width: '([\d.]+)(rem)'/) }]
+
+  // The name gets what the others leave. Widths of the list in rem, from a small to a wide window.
+  for (const columns of [sizes, archived]) {
+    for (let list = 36; list <= 120; list++) {
+      const others = columns
+        .filter(({ hide }) => list >= hide)
+        .reduce((sum, { size: [, size, unit] }) => sum + (unit === '%' ? (list * size) / 100 : Number(size)), 0)
+
+      assert.ok(list - others >= 7, `${list - others}rem are left at ${list}rem`)
+    }
+  }
+})
+
 test('the three entries share a prefix, and each page has the name of its entry', async () => {
   const { shown } = load()
   await settled()

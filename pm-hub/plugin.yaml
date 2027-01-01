@@ -1,5 +1,5 @@
 name: pm-hub
-version: 0.10.0
+version: 0.10.1
 description: Pm-ai-hub, project management for Hermes agents. A CEO sets up projects, Project Managers do the work, and you decide in Company · Inbox.
 requires_hermes: ">=1.1.1"
 # Only read when the owner approved one entry of the vault for an employee.

@@ -869,6 +869,7 @@ class ManyProjectsTest(unittest.TestCase):
         for number in range(50):
             store.add_project(path, f"p{number}", f"Project {number}")
             store.set_agent(path, f"pm-{number}", MANAGER, f"p{number}")
+            (home / "profiles" / f"pm-{number}").mkdir(parents=True)
         router = api.dashboard_backend.build_router(SimpleNamespace(services=Services()))
         read = {route.path: route.endpoint for route in router.routes}
         asked.clear()
@@ -881,6 +882,13 @@ class ManyProjectsTest(unittest.TestCase):
         self.assertEqual(len(agents), 50)
         self.assertEqual(agents[0]["folder"], str(registry.projects.folder(home, agents[0]["agent"].replace("pm-", "p"))))
         self.assertLess(len(asked), 5)
+        # An agent that was deleted in Hermes cannot get new rules, so the page must not try it on every load.
+        (home / "profiles" / "pm-7").rmdir()
+        (home / "profiles" / ".deleted").mkdir()
+        (home / "profiles" / ".deleted" / "pm-8").write_text("deleted")
+        store.set_agent(path, "default", CEO)
+        left = {agent["agent"] for agent in read["/roles"]()["agents"]}
+        self.assertEqual(left, {"default", *(f"pm-{number}" for number in range(50) if number not in (7, 8))})
 
 
 class ProjectFolderTest(unittest.TestCase):
