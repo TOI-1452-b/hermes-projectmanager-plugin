@@ -86,6 +86,21 @@ class ChannelTest(g.Gateway):
         for offered in FakeModel.offered:
             self.assertEqual(offered & SHELL, set())
 
+    def test_a_pdf_attached_to_the_chat_is_read(self):
+        from reportlab.pdfgen.canvas import Canvas
+        for agent, words in (("second", "The launch is in spring"), ("other", SECRET)):
+            folder = HOME / "profiles" / agent / "attachments"
+            folder.mkdir(parents=True, exist_ok=True)
+            pdf = Canvas(str(folder / "web-1-Pitch.pdf"))
+            pdf.drawString(72, 700, words)
+            pdf.save()
+        self.chat("second", ask_all(*(("read_file", {"path": str(HOME / "profiles" / agent / "attachments" / "web-1-Pitch.pdf")})
+                                      for agent in ("second", "other"))))
+        texts = [text for _, text in FakeModel.results]
+        self.assertTrue(any("The launch is in spring" in text for text in texts), texts)
+        self.assertTrue(any("outside your folder" in text for text in texts), texts)
+        self.assertFalse(any(SECRET in text for text in texts), texts)
+
     def test_terminal_chat(self):
         self.chat("second", self.attack())
         self.check()

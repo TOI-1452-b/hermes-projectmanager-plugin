@@ -24,6 +24,8 @@ _FILE_TOOLS = {
     "patch": {"path", "old_string", "new_string", "replace_all", "mode"},
     "search_files": {"path", "pattern", "target", "file_glob", "limit", "offset", "order", "output_mode", "context"},
 }
+# Where Hermes puts what somebody attaches to a chat with this agent: files, and pictures.
+_UPLOADS = ("attachments", "images")
 _ONLINE = ("http://", "https://", "data:")
 _LEAVES_THE_COMPANY = ("mcp__", "connectors__")
 # What an access mode may not use of the tools that roles may use. Nobody is there to answer ``clarify``.
@@ -158,6 +160,8 @@ def _inside(ctx: HookContext, member: dict, given: object) -> Path:
     if not isinstance(given, str) or "\0" in given or not os.path.isabs(given) or os.path.realpath(given) != given:
         raise Stop(f"Give a path inside your folder, {reach.base}.")
     path = Path(given)
+    if _is_upload(ctx, path):
+        return path
     if not reach.area(path) and member["role"] in roles.MODES:
         raise Stop(f"{given} is outside your folder, {reach.base}. Do not look for a way around it. If you need it, "
                    f"{_whom_to_tell(member)}.")
@@ -168,9 +172,18 @@ def _inside(ctx: HookContext, member: dict, given: object) -> Path:
     return path
 
 
+def _is_upload(ctx: HookContext, path: Path) -> bool:
+    """Whether somebody attached this file to a chat with this agent. It may be read, and never changed."""
+    home = Path(os.path.realpath(ctx.services.profile_home))
+    # Only what is inside: when the folder itself is a link, the real path is elsewhere and does not match.
+    return any(home / name in path.parents for name in _UPLOADS)
+
+
 def _check_write(ctx: HookContext, member: dict, path: Path) -> None:
     reach = _reach(ctx, member)
     area = reach.area(path, write=True)
+    if area is None and _is_upload(ctx, path):
+        raise Stop("You may only read what was attached to your chat. Write into your own folder instead.")
     if area is None and member["role"] in roles.MODES:
         raise Stop("Your access mode only lets you read here. Do not look for a way around it. Put your result into the "
                    "note of the task.")

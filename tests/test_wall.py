@@ -124,6 +124,35 @@ class WallTest(Offline):
             with self.subTest(path):
                 self.refused("write_file", {"path": path, "content": "x"})
 
+    def test_what_was_attached_to_the_chat_is_only_read(self):
+        """The folders where Hermes puts uploads, and nothing else in the agent's home."""
+        home = self.home / "profiles" / "me"
+        for agent in (home, self.other_home):
+            for name in ("attachments", "images", "attachments-old"):
+                (agent / name).mkdir(parents=True)
+                (agent / name / "x.pdf").write_text("x")
+        (home / "config.yaml").write_text("secret")
+        (home / "attachments" / "link").symlink_to(self.other_home)
+        self.host = lambda: TestHost(hub.plugin, services=FakeServices(profile_home=home, session_id="s1"))
+        with self.host() as host:
+            host.call_tool("list_projects", {})
+        for role, project in ((MANAGER, "alpha"), (CEO, None), ("reader", "alpha")):
+            store.set_agent(self.path, store.list_calls(self.path)[0]["agent"], role, project)
+            with self.subTest(role):
+                file = str(home / "attachments" / "x.pdf")
+                self.allowed("read_file", {"path": file})
+                self.allowed("vision_analyze", {"image_url": str(home / "images" / "x.pdf"), "question": "?"})
+                self.refused("write_file", {"path": file, "content": "x"})
+                self.refused("patch", {"path": file, "old_string": "x", "new_string": "y"})
+                for path in (home / "config.yaml", home / "attachments-old" / "x.pdf", home / "attachments" / ".." / "config.yaml",
+                             home / "attachments" / "link" / "SOUL.md", self.other_home / "attachments" / "x.pdf", home):
+                    self.refused("read_file", {"path": str(path)})
+        # The folder itself as a link opens nothing.
+        (home / "images" / "x.pdf").unlink()
+        (home / "images").rmdir()
+        (home / "images").symlink_to(self.other_home)
+        self.refused("read_file", {"path": str(home / "images" / "SOUL.md")})
+
     def test_images_and_subagents_follow_the_same_limits(self):
         for image in ("../beta/x.png", str(self.home / "x.png"), "file:///etc/passwd", f"file://{self.mine}/x.png", None):
             with self.subTest(image):
