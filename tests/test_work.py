@@ -192,7 +192,9 @@ class WorkTest(g.Gateway):
                 slug = f"restart-{how.name.lower()}"
                 before = len(Model.turns)
                 self.begin(slug, hangs=True)
-                self.until(lambda: len(Model.turns) > before + 1, "The work never began")
+                # This turn, and not a late one of the test before: Hermes starts a turn by itself that had not begun.
+                self.until(lambda: any(t.startswith("Answer from the owner") for t in Model.turns[before:]),
+                           "The work never began")
                 self.gateway.send_signal(how)
                 Model.free.set()
                 self.gateway.wait(30)
