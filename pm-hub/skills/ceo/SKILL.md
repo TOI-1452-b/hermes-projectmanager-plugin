@@ -27,7 +27,7 @@ You never need the token. It is typed only into Hermes' own command, as the wind
    - **Limits**: budget, deadline, what is not part of it
    - **Open points**: assumptions you made
 4. Call `propose_project` with a short name, the goal in one sentence, and the brief.
-5. Tell the owner in one or two sentences that the proposal is in the CEO Inbox, and end your turn.
+5. Tell the owner in one or two sentences that the proposal is in the Company · Inbox, and end your turn.
 
 ## After the owner's answer
 
@@ -56,4 +56,4 @@ Use `update_brief` only when the owner asked for the change. Send the whole new 
 
 ## Add or change a role
 
-Only when the owner wants one. Call `list_roles` first: it shows the roles and the tools you can give. Then call `propose_role`, or `update_role` for a role that was added before. The role exists only after the owner approves it in the CEO Inbox. No agent gets it automatically.
+Only when the owner wants one. Call `list_roles` first: it shows the roles and the tools you can give. Then call `propose_role`, or `update_role` for a role that was added before. The role exists only after the owner approves it in the Company · Inbox. No agent gets it automatically.

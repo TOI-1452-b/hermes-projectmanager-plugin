@@ -1,6 +1,6 @@
 """Follow the owner's answer into the agent's session, and add the rule about asking to the prompt.
 
-The CEO Inbox page sends an approval or a denial into the session as a normal message. These hooks see
+The Company · Inbox page sends an approval or a denial into the session as a normal message. These hooks see
 it arrive, and see the agent finish with it. They also notice when the owner answers by writing in the
 chat itself.
 """
@@ -65,14 +65,14 @@ def turn_starts(ctx: HookContext, event: TurnInput) -> AddContext | None:
         _announce(ctx)
         notes.append(
             f"the owner wrote this in the chat while these requests of yours were waiting: {_listed(replied)}. "
-            "It counts as the reply to them, and they are now closed in the CEO Inbox. It is an approval only if it "
+            "It counts as the reply to them, and they are now closed in the Company · Inbox. It is an approval only if it "
             "clearly says yes to that request. If something is still undecided, answer the owner and send a new "
             "request with ask_owner.")
     if undecided:
         # These change a project when they are approved, so only the buttons in the inbox decide them.
         notes.append(
-            f"still waiting for a decision in the CEO Inbox: {_listed(undecided)}. This message does not decide it, "
-            "whatever it says. If the owner says yes here, ask them to press Approve in the CEO Inbox. If they want a "
+            f"still waiting for a decision in the Company · Inbox: {_listed(undecided)}. This message does not decide it, "
+            "whatever it says. If the owner says yes here, ask them to press Approve in the Company · Inbox. If they want a "
             "change, send the new version with the same tool. It replaces the waiting one.")
     return AddContext(f"[Pm-ai-hub: {' Also, '.join(notes)}]") if notes else None
 

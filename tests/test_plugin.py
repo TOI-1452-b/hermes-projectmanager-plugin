@@ -606,7 +606,7 @@ class RequestTest(unittest.TestCase):
     def test_a_yes_in_the_chat_does_not_approve_a_plan(self):
         self.tool("submit_plan", plan="1. Write")
         added = self.turn("Yes, go")
-        self.assertIn("press Approve in the CEO Inbox", added["context"])
+        self.assertIn("press Approve in the Company · Inbox", added["context"])
         self.assertEqual((self.row()["status"], self.project()["status"]), ("needs_you", "planning"))
 
     def test_an_archived_project_can_only_be_read(self):

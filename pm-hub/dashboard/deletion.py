@@ -320,7 +320,8 @@ def preview(store, path: Path, home: Path, project: dict) -> dict:
     return {
         "project": slug, "name": project["name"], "folder": {"path": str(base), "there": base.is_dir(), **count_files(base)},
         "record": {**store.count_records(path, slug), "reports": int(bool(project["report"]))}, "agents": agents,
-        "stays": {"ceo": ceo, "projects": len(store.list_projects(path)) - 1, "agents": len(present - doomed - {ceo})},
+        # The default agent lives in the home itself, not under profiles.
+        "stays": {"ceo": ceo, "projects": len(store.list_projects(path)) - 1, "agents": len(present - doomed - {ceo}) + 1},
         "deletion": state(store.find_deletion(path, slug))}
 
 

@@ -117,7 +117,7 @@ def _for_agent(row: dict) -> dict:
 
 
 def propose_project(caller: Caller, name: str, goal: str, brief: str) -> dict:
-    """Propose a new project to the owner. It creates nothing: the proposal goes to the CEO Inbox, and only the
+    """Propose a new project to the owner. It creates nothing: the proposal goes to the Company · Inbox, and only the
     owner's approval creates the project with its folder, its brief and a Project Manager. Calling it again with
     the same name replaces a proposal that is still waiting.
 
@@ -251,7 +251,7 @@ def _change_task(caller: Caller, task: int, decide: Callable[[dict], dict]) -> d
     try:
         row = store.change_task(caller.database, caller.scope, task, decide, asker=caller.agent)
     except LookupError as error:
-        raise Refused("A task waits for the owner only while a request of yours is open in the CEO Inbox. Send the "
+        raise Refused("A task waits for the owner only while a request of yours is open in the Company · Inbox. Send the "
                       "request first, then set the task to waiting.") from error
     if row is None:
         raise Refused(f"There is no task {task}{' in your project' if caller.scope else ''}. Call list_tasks to see the "
@@ -368,7 +368,7 @@ def list_roles(caller: Caller) -> dict:
 def propose_role(caller: Caller, name: str, description: str, folder: Literal["project", "company"],
                  access: Literal["read", "read-write"], tools: list[str], access_method: str, rules: list[str],
                  text: str) -> dict:
-    """Propose a new role to the owner. It exists only after the owner approves it in the CEO Inbox, and it can never
+    """Propose a new role to the owner. It exists only after the owner approves it in the Company · Inbox, and it can never
     have more access than you. Calling it again with the same name replaces a proposal that is still waiting.
 
     name: a short name, for example "Reviewer".
@@ -454,7 +454,7 @@ def ask_owner(caller: Caller, kind: Literal["approval", "information"], subject:
 
 def request_access(caller: Caller, path: str, mode: Literal["read", "read-write"], reason: str) -> dict:
     """Ask the owner to open one more folder for you, for example the folder of another project. It opens only after
-    the owner approves it in the CEO Inbox, and the owner can end it at any time. Hermes' own files are never opened.
+    the owner approves it in the Company · Inbox, and the owner can end it at any time. Hermes' own files are never opened.
 
     path: the full path of one folder that exists, not of a file. It opens with everything inside it, so ask for the
     smallest folder that is enough.
@@ -499,7 +499,7 @@ def _send_to_owner(caller: Caller, kind: str, priority: str, subject: str, body:
         caller.announce("requests.changed", {"id": row["id"]})
     return {"request": row["id"], "status": "waiting for the owner", "next":
             "You have no answer yet. Do not do what you asked about, and do not ask again. Finish what does not "
-            "depend on the answer, then tell the user it is waiting in the CEO Inbox and end your turn."}
+            "depend on the answer, then tell the user it is waiting in the Company · Inbox and end your turn."}
 
 
 # --- the registry ------------------------------------------------------------------------------

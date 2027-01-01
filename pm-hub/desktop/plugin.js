@@ -1174,7 +1174,7 @@ const PROJECT_COLUMNS = [
   {
     id: 'status',
     label: 'Status',
-    width: '9rem',
+    width: '11rem',
     cell: row =>
       jsx(Badge, {
         variant: row.deletion ? 'destructive' : row.archived_at ? 'muted' : PROJECT_BADGE[stateOf(row)],
@@ -2359,7 +2359,7 @@ async function applyRole(rest, agent) {
 }
 
 // The version of this page, the same as in plugin.yaml. After an update Hermes can keep running the old server part.
-const VERSION = '0.9.0'
+const VERSION = '0.9.1'
 
 // One slot, so each message about an update replaces the one before.
 const UPDATE_NOTICE = 'pm-hub-update'
@@ -2380,6 +2380,22 @@ async function applyRolesAtStart(rest) {
   return applyRoles(rest, false)
 }
 
+/** The failures that count. A second window can update the same agents at the same time: then Hermes tells one of the
+ *  two that nothing changed. The project of an agent can also be deleted meanwhile. */
+async function stillOld(rest, failed) {
+  let left = failed
+
+  for (let tries = 0; tries < 10 && left.length; tries++) {
+    if (tries) {
+      await pause(START_WAIT_MS)
+    }
+    const { agents, plugin } = await rest('/roles')
+    left = left.filter(row => agents.some(agent => agent.agent === row.agent && (!agent.up_to_date || plugin !== VERSION)))
+  }
+
+  return left
+}
+
 async function applyRolesNow(rest, look) {
   const { agents, plugin } = await rest('/roles')
   // An old server part calls its old rules current. Loading the code of one agent brings the new server part.
@@ -2397,15 +2413,17 @@ async function applyRolesNow(rest, look) {
       message: `${agent.agent} is loading the current rules. Until this is done, your agents can still work by the old rules. Keep this window open. It can take a few minutes.`
     })
     // One agent that fails must not keep the others from their rules.
-    await applyRole(rest, agent).catch(error => failed.push(`${agent.agent}: ${reason(error)}`))
+    await applyRole(rest, agent).catch(error => failed.push({ agent: agent.agent, text: `${agent.agent}: ${reason(error)}` }))
   }
 
-  if (failed.length) {
+  const left = failed.length ? await stillOld(rest, failed) : []
+
+  if (left.length) {
     host.notify({
       id: UPDATE_NOTICE,
       kind: 'error',
       title: 'Not every agent has the current rules',
-      message: `${failed.join(' ')} Reload the page to try again.`
+      message: `${left.map(row => row.text).join(' ')} Reload the page to try again.`
     })
   } else if (old.length) {
     // When the server part was replaced on the way, the agents got the old rules a moment ago.

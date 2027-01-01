@@ -130,7 +130,7 @@ function all(node, wanted, found = []) {
   return found
 }
 const button = (page, label) => all(page, node => node.type === 'Button' && node.props.children === label)
-const settled = () => new Promise(done => setTimeout(done, 5))
+const settled = (ms = 5) => new Promise(done => setTimeout(done, ms))
 
 test('each sidebar entry opens its page', () => {
   const { shown } = load()
@@ -716,7 +716,7 @@ test('an agent that did not load the current code is reported and tried again', 
     (options && saved.push(path), { requests: [], roles, agents: [holder({ up_to_date: false })] })
   const call = (kind, method) => (method === 'plugins.manage' ? { gateway_reloaded: false } : { code: 0, output: '' })
   const { called } = load({ rest, call })
-  await settled()
+  await settled(100)
   assert.deepEqual(saved, [])
   const notices = called.filter(([kind]) => kind === 'notify').map(([, notice]) => notice)
   assert.deepEqual(notices.map(notice => [notice.id, notice.kind]), [['pm-hub-update', 'warning'], ['pm-hub-update', 'error']])
@@ -730,7 +730,7 @@ test('during an update a message names the agent until all are done, and a failu
   const call = (kind, method, params) =>
     method === 'plugins.manage' ? { gateway_reloaded: params.profile !== 'pm-a' } : { code: 0, output: '' }
   const { called } = load({ rest, call })
-  await settled()
+  await settled(100)
   const notices = called.filter(([kind]) => kind === 'notify').map(([, notice]) => notice)
   assert.ok(notices.every(notice => notice.id === 'pm-hub-update'))
   assert.deepEqual(notices.map(notice => notice.title), [
@@ -740,6 +740,22 @@ test('during an update a message names the agent until all are done, and a failu
   assert.match(notices[3].message, /pm-a/)
   assert.doesNotMatch(notices[3].message, /pm-b|pm-c/)
   assert.deepEqual(saved, ['/agents/pm-b/role', '/agents/pm-c/role'])
+})
+
+test('an agent that a second window updated, or that was deleted meanwhile, is no failure', async () => {
+  let asked = 0
+  const rest = async path => {
+    if (path !== '/roles') return { requests: [] }
+    asked += 1
+    // pm-b is deleted during the update. The other window is done with pm-a a moment later.
+    const agents = asked === 1 ? ['pm-a', 'pm-b'] : ['pm-a']
+    return { requests: [], roles, agents: agents.map(agent => holder({ agent, up_to_date: asked > 2 })) }
+  }
+  const call = (kind, method) => (method === 'plugins.manage' ? { unchanged: true } : { code: 0, output: '' })
+  const { called } = load({ rest, call })
+  await settled(100)
+  const last = called.filter(([kind]) => kind === 'notify').at(-1)[1]
+  assert.equal(last.kind, 'success')
 })
 
 test('the page, the server part and the plugin have the same version', async () => {

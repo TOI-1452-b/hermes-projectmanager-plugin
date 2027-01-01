@@ -137,7 +137,7 @@ class ServerTest(unittest.TestCase):
         [agent] = found["agents"]
         self.assertEqual({k: agent[k] for k in ("agent", "action", "chats", "jobs", "channels", "working")},
                          {"agent": "pm-alpha", "action": "delete", "chats": 1, "jobs": 0, "channels": [], "working": False})
-        self.assertEqual(found["stays"], {"ceo": "ceo", "projects": 1, "agents": 2})
+        self.assertEqual(found["stays"], {"ceo": "ceo", "projects": 1, "agents": 3})
 
         others = [self.home / "profiles" / name for name in ("ceo", "pm-stranger", "pm-alpha-2")]
         others += [self.folders / "alpha-2", outside]
